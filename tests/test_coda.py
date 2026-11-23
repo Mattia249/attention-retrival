@@ -50,13 +50,15 @@ def test_throughput_e_embeddings_si_trovano():
         assert "bench" in d["cmd"][1] or "scripts" in d["cmd"][1], d["cmd"]
 
 
-def test_stima_di_memoria_eager_esplode_a_262k_sdpa_no():
-    """V5: la matrice di attenzione eager a 262.144 token non sta nei 24 GiB."""
+def test_stima_di_memoria_eager_esplode_sdpa_e_lineare():
+    """V5: eager e` quadratico; sdpa (senza enable_gqa) e` lineare ma a 262K non sta in 24 GiB."""
     eager = stima_gib(262144, 16, 1024, 8, 256, "eager")
-    sdpa = stima_gib(262144, 16, 1024, 8, 256, "sdpa")
     assert eager > 500, eager
-    assert sdpa < 8, sdpa
-    assert eager > 24 and sdpa < 24, "a 262K token solo sdpa puo` girare su una 3090"
+    # sdpa: coefficiente empirico, sonda 2026-11-23 (L=16: 8K 2,0 / 32K 4,7 / 128K 15,6 GiB)
+    assert stima_gib(8192, 16, 1024, 8, 256, "sdpa") == pytest.approx(2.0, abs=0.3)
+    assert stima_gib(131072, 16, 1024, 8, 256, "sdpa") == pytest.approx(15.6, abs=1.0)
+    s128, s262 = (stima_gib(n, 16, 1024, 8, 256, "sdpa") for n in (131072, 262144))
+    assert s128 < 24 < s262
     assert stima_gib(8192, 8, 1024, 8, 256, "sdpa") < stima_gib(262144, 16, 1024, 8, 256, "sdpa")
 
 

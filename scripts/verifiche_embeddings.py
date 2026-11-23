@@ -490,14 +490,7 @@ def main(argv: list[str] | None = None) -> int:
             f"- stato: **{r.get('stato')}** | dettagli: `runs/<data>-embeddings/REPORT.md`",
             "",
         ]
-        if chiave in testo:
-            inizio = testo.index(chiave)
-            resto = testo[inizio:]
-            tag = resto.find("## ", len(chiave))
-            fine = inizio + len(chiave) + tag if tag > 0 else len(testo)
-            testo = testo[:inizio] + "\n".join(righe) + "\n" + testo[fine:]
-        else:
-            testo = testo.rstrip() + "\n\n" + "\n".join(righe) + "\n"
+        testo = new_run.sostituisci_sezione(testo, chiave, righe)
     report.write_text(testo, encoding="utf-8")
 
     print(f"report: {run_dir / 'REPORT.md'}")

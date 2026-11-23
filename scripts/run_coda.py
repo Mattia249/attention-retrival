@@ -156,14 +156,7 @@ def aggiorna_v5(run_root: Path) -> dict | None:
             "",
         ]
     )
-    if marcatore in testo:
-        inizio = testo.index(marcatore)
-        resto = testo[inizio:]
-        tag = resto.find("## ", len(marcatore))
-        fine = inizio + len(marcatore) + tag if tag > 0 else len(testo)
-        testo = testo[:inizio] + sezione + "\n" + testo[fine:]
-    else:
-        testo = testo.rstrip() + "\n\n" + sezione + "\n"
+    testo = new_run.sostituisci_sezione(testo, marcatore, sezione.splitlines())
     report.write_text(testo, encoding="utf-8")
     return {"esito": esito, "report": str(report)}
 

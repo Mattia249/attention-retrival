@@ -38,6 +38,8 @@ import new_run  # noqa: E402
 
 # Taglie della tabella di M0-S1-T2.
 TAGLIE_PIANO = (8192, 32768, 131072, 262144)
+FRAZIONE_MEMORIA = 0.9  # tetto di memoria del processo: OOM subito, mai spill in RAM
+FATTORE_NON_FATTIBILE = 2.0  # stima > 2x la VRAM totale: non si tenta nemmeno
 MOTIVO_LUNGHE = (
     "non misurata: richiede la GPU libera (vedi --min-free-gib) e i kernel di V4; "
     "l'implementazione di riferimento e` lenta e consuma troppa memoria"
@@ -47,17 +49,20 @@ MOTIVO_LUNGHE = (
 def stima_gib(n_token: int, L: int, hidden: int, n_q: int, head_dim: int, impl: str) -> float:
     """Stima grezza della memoria del forward, in GiB (per il gate e il piano).
 
-    - stato attivo: ``n_token * hidden * 2`` byte per layer vivo (punto 1);
-    - attention **eager**: la matrice ``n_q * n^2`` in fp16, che a 262K token esplode;
-    - attention **sdpa**: flash, memoria lineare in ``n`` (0,25 GiB a 262K).
+    - **eager**: la matrice ``n_q * n^2`` in fp16 (esplode oltre ~32K token) piu` lo
+      stato attivo ``n * hidden * 2`` byte;
+    - **sdpa** (backend efficient, senza ``enable_gqa``: ``ar.model.backbone``): memoria
+      **lineare**, ~0,115 MiB per token piu` i pesi (embedding 0,47 GiB + ~0,04 GiB per
+      layer). Coefficiente **empirico**, sonda del 2026-11-23 a L = 16: 8K = 2,0 GiB,
+      32K = 4,7, 64K = 8,3, 128K = 15,6 GiB. Quindi 262K non sta in un forward unico.
     """
     attivo = n_token * hidden * 2 / 2**30
-    pesi = L * hidden * hidden * 12 * 2 / 2**30  # ~12*hidden^2 parametri/layer, bf16
     if impl == "eager":
+        pesi = L * hidden * hidden * 12 * 2 / 2**30  # ~12*hidden^2 parametri/layer, bf16
         att = n_q * n_token * n_token * 2 / 2**30
-    else:
-        att = max(0.25, n_token * n_q * head_dim * 2 / 2**30)
-    return round(attivo + pesi + att, 2)
+        return round(attivo + pesi + att, 2)
+    pesi = 0.47 + 0.04 * L
+    return round(pesi + n_token * 0.115 / 1024, 2)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -121,6 +126,12 @@ def main(argv: list[str] | None = None) -> int:
             device = "cuda"
         else:
             device = "cpu"
+    totale_gib = 0.0
+    if torch.cuda.is_available() and str(device).startswith("cuda"):
+        # fail-fast: su Windows (WDDM) senza un tetto il driver puo` riversare la memoria
+        # in RAM di sistema e la misura diventa lentissima e senza senso invece di un OOM
+        torch.cuda.set_per_process_memory_fraction(FRAZIONE_MEMORIA)
+        totale_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
 
     run_dir = new_run.create_run(
         "throughput-encode", config_dir=ROOT / "configs", runs_dir=a.runs_dir
@@ -146,7 +157,23 @@ def main(argv: list[str] | None = None) -> int:
                     torch.cuda.empty_cache()
                     libera_gib = torch.cuda.mem_get_info()[0] / 2**30
                     richiesta = stima_gib(n, L, hidden, n_q, head_dim, impl)
-                    if libera_gib < max(a.min_free_gib, richiesta):
+                    if richiesta > FATTORE_NON_FATTIBILE * totale_gib:
+                        righe.append(
+                            {
+                                "L": L,
+                                "attn": impl,
+                                "token": n,
+                                "device": device,
+                                "esito": (
+                                    f"non fattibile: ~{richiesta} GiB stimati contro "
+                                    f"{totale_gib:.0f} GiB di VRAM (non e` un rinvio)"
+                                ),
+                            }
+                        )
+                        print(f"L={L} {impl} {n} token: NON FATTIBILE (~{richiesta} GiB)")
+                        continue
+                    serve = max(a.min_free_gib, min(richiesta, FRAZIONE_MEMORIA * totale_gib))
+                    if libera_gib < serve:
                         rinviate += 1
                         righe.append(
                             {
@@ -259,9 +286,11 @@ def main(argv: list[str] | None = None) -> int:
             ]
             + [
                 "",
-                "Nota: la tabella completa di M0-S1-T2 (8K, 32K, 128K, 262K per L in "
-                "{8, 12, 16}) va misurata con la GPU libera e i kernel di V4; le righe "
-                "non misurate sono elencate qui sopra con il motivo.",
+                "Note: `non fattibile` = la stima supera 2x la VRAM (eager a >= 128K: la "
+                "matrice di attenzione da sola e` centinaia di GiB). Una riga con "
+                "`OutOfMemoryError` e` un tentativo reale fermato dal tetto del "
+                f"{int(FRAZIONE_MEMORIA * 100)}% della VRAM. Kernel Gated DeltaNet: "
+                "implementazione PyTorch di riferimento (V4).",
                 "",
             ]
         ),

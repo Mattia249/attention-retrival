@@ -23,6 +23,24 @@ NI = NotImplementedError
 __all__ = ["Backbone"]
 
 
+def sdpa_senza_gqa_nativo() -> bool:
+    """Fa espandere le KV a 8 teste a transformers prima di ``sdpa`` (niente ``enable_gqa``).
+
+    Con ``enable_gqa=True`` torch 2.11 (cu128, sm_86, head_dim 256) ripiega sul backend
+    **MATH**, che costa O(n^2) memoria: a L = 16 gia` 16K token vanno in OOM sulla 3090
+    (sonda del 2026-11-23). Con ``repeat_kv`` il backend *efficient* e` lineare (a 32K,
+    1,3 GiB invece di 32 GiB). Ritorna True se ha applicato la modifica.
+    """
+    try:
+        from transformers.integrations import sdpa_attention as sa
+    except Exception:
+        return False
+    if not hasattr(sa, "use_gqa_in_sdpa"):
+        return False
+    sa.use_gqa_in_sdpa = lambda *args, **kwargs: False
+    return True
+
+
 class Backbone:
     """Modello congelato (``torch.no_grad``) troncato ai layer 1..L."""
 
@@ -82,6 +100,8 @@ class Backbone:
         self.L = cfg.layer
         self.attn_impl = attn_impl
         self.layers_attr = cfg.layers_attr
+        if attn_impl == "sdpa":
+            sdpa_senza_gqa_nativo()
 
         contenitore, nome, layers = self._localizza_layer(model, self.layers_attr)
         n_totale = len(layers)
@@ -269,6 +289,9 @@ class Backbone:
         import torch
 
         ids = torch.randint(0, 1000, (1, n_tokens), device=device)
+        if torch.cuda.is_available() and str(device).startswith("cuda"):
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()  # picco di QUESTA misura
         for _ in range(max(1, reps - 1)):
             self.encode(ids)
         if torch.cuda.is_available() and str(device).startswith("cuda"):

@@ -239,14 +239,7 @@ def main(argv: list[str] | None = None) -> int:
         "",
     ]
     testo = report.read_text("utf-8") if report.is_file() else "# Verifiche M0\n"
-    if MARCATORE in testo:
-        inizio = testo.index(MARCATORE)
-        resto = testo[inizio:]
-        tag = resto.find("## ", len(MARCATORE))
-        fine = inizio + len(MARCATORE) + tag if tag > 0 else len(testo)
-        testo = testo[:inizio] + "\n".join(righe) + "\n" + testo[fine:]
-    else:
-        testo = testo.rstrip() + "\n\n" + "\n".join(righe) + "\n"
+    testo = new_run.sostituisci_sezione(testo, MARCATORE, righe)
     report.write_text(testo, encoding="utf-8")
 
     print(esito)

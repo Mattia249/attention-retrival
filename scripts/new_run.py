@@ -44,6 +44,36 @@ META_KEYS = (
 )
 
 
+PREFISSO_MARCATORE = "<!-- verifiche-"
+
+
+def sostituisci_sezione(testo: str, marcatore: str, righe: list[str]) -> str:
+    """Sostituisce la sezione di ``marcatore`` in ``testo`` (o la accoda se manca).
+
+    La sezione va dal marcatore al **marcatore successivo** (``<!-- verifiche-``) o a
+    fine file: i titoli ``##``/``###`` interni non la chiudono. Se il marcatore compare
+    piu` volte (report sporchi di versioni precedenti) resta una sola sezione, la nuova.
+    """
+    nuova = "\n".join(righe).rstrip() + "\n"
+    if marcatore not in testo:
+        return testo.rstrip() + "\n\n" + nuova
+    pezzi: list[str] = []
+    pos = 0
+    messa = False
+    while True:
+        inizio = testo.find(marcatore, pos)
+        if inizio < 0:
+            pezzi.append(testo[pos:])
+            break
+        pezzi.append(testo[pos:inizio])
+        prossimo = testo.find(PREFISSO_MARCATORE, inizio + len(marcatore))
+        if not messa:
+            pezzi.append(nuova + ("\n" if prossimo >= 0 else ""))
+            messa = True
+        pos = prossimo if prossimo >= 0 else len(testo)
+    return "".join(pezzi)
+
+
 def git_commit(root: Path | None = None) -> str:
     """Hash del commit corrente, o ``"no-git"`` fuori da un repository."""
     root = root or Path.cwd()
