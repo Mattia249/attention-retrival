@@ -26,15 +26,15 @@ Ogni verifica produce una sezione in `runs/<data>-verifiche/REPORT.md`, con il c
 | V2 | Quali layer sono di attenzione piena: il piano li indica come 4, 8, 12, 16, 20, 24 contati da 1 | Lettura del campo della config che descrive il tipo di layer; un test confronta la lista con il piano | → **CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md`: `text_config.layer_types` = 4, 8, 12, 16, 20, 24 contati da 1 (coincide)
 | V3 | Struttura dell'attenzione: norme su q e k, RoPE (parziale o no), gate di output, mappa GQA da 8 teste Q a 2 teste KV, head_dim 256 | Ricalcolo a mano dell'attenzione delle ultime n_q righe; deve coincidere con l'output eager del modulo (tolleranza 1e-2 in bf16) | → **CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md`: GQA 8Q/2KV, head_dim 256, RoPE parziale 25%, gate di output presente, RMSNorm (1 + w); test numerico verde
 | V4 | Kernel veloci di Gated DeltaNet (pacchetti e se sono necessari) | Forward di 32K token con e senza i kernel; si registrano tempo e messaggi di fallback | → **APERTA, fallback registrato** in `runs/2026-11-23-verifiche/REPORT.md` + `kernel.json`: `flash-linear-attention` e `causal_conv1d` non si compilano su Windows (CUDA 13.0 contro i binari torch cu128); transformers usa l'**implementazione PyTorch di riferimento** (12.800 token/s a L = 12 con sdpa su un forward da 50K token)
-| V5 | FlashAttention 2 su sm_86 con il modello; memoria a 262K token fino a L | Forward di 262.144 token fino a L = 16 senza OOM; si registra il picco di memoria video | → **APERTA, fallback registrato** in `runs/2026-11-23-verifiche/REPORT.md`: `flash-attn` non si installa (CUDA 13.0 di sistema contro torch cu128); si usa **sdpa** (2.048 token: 14.072 token/s; 8.192: 8.997; picco 6,1 GiB). **eager e` piu` veloce** (20.006 e 15.097 token/s) e resta l'implementazione dei record; la prova a 262.144 token resta da fare
+| V5 | FlashAttention 2 su sm_86 con il modello; memoria a 262K token fino a L | Forward di 262.144 token fino a L = 16 senza OOM; si registra il picco di memoria video | → **APERTA, fallback registrato** in `runs/2026-11-23-verifiche/REPORT.md`: `flash-attn` non si installa (CUDA 13.0 di sistema contro torch cu128); si usa **sdpa** (2.048 token: 14.072 token/s; 8.192: 8.997; picco 6,1 GiB). **eager e` piu` veloce** (20.006 e 15.097 token/s) e resta l'implementazione dei record; la prova a 262.144 token si lancia con `scripts/run_coda.py` (piano di memoria: `bench/throughput_encode.py --pianifica` → eager a 262K chiede ~1.025 GiB di sola matrice di attenzione, **non sta nei 24 GiB**; sdpa ~1,9 GiB)
 | V6 | `torch._int_mm`: vincoli di forma e throughput sulla 3090 | Benchmark che riporta i TOPS misurati, da confrontare con i ~284 teorici citati a memoria | → **CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md`: `torch._int_mm` 8192³ = **61,6 TOPS**, fp16 = **64,0 TFLOPS** (rapporto 0,96x, ~22% dei ~284 teorici) → **l'indicizzatore int8 non conviene**, si usa fp16/bf16 (docs/05)
 | V7 | `tl.dot` int8 con accumulo int32 in Triton su sm_86 | Kernel minimo uguale a `torch._int_mm` su matrici casuali | → **APERTA, via libera registrato**: `triton-windows 3.9.0` compila e gira su Windows (kernel con interi verificato uguale a torch); il matmul `tl.dot` int8 si misura in M4-S10-T1
 | V8 | Larghezza e generazione del link PCIe dopo il cambio di scheda madre | `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current --format=csv` sotto carico, più una copia host → device di 1 GB da memoria pinned (GB/s) | → **APERTA, baseline registrato**: link gen 4 x16 (max 4 x16); copia pinned da 1 GiB a **10,2 GiB/s** a GPU libera e 4,1 GiB/s con la GPU occupata. Si rifa` dopo il cambio di scheda madre
 | V9 | `bm25s` con stemming italiano | Indice di 1.000 blocchi; "rimborsi" trova "rimborso" | → **CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md` + `bm25.json`: 1.000 blocchi reali indicizzati con bm25s 0.3.16 + Stemmer(italian); "rimborsi" trova il blocco con "rimborso" in **posizione 0** con lo stemmer, in posizione 1 senza (solo parole di contesto)
-| V10 | jina-embeddings-v3: licenza, embedding per token prima del pooling, adapter `retrieval.passage`, contesto di 8.192 token | Late chunking su un documento da 6K token: un vettore per blocco; la licenza va annotata nel report |
-| V11 | PyLate con GTE-ModernColBERT | Indicizzazione e ricerca su 100 chunk |
-| V12 | Qwen3-Embedding-0.6B e Qwen3-Reranker-0.6B: prompt e istruzioni corretti | Ricerca e rerank su 100 chunk, con un esempio noto in cima |
-| V13 | Input visivo di Qwen3.5: processor, token visivi per pagina alla risoluzione scelta, corrispondenza tra token visivi e regioni della pagina | Una pagina: il conteggio dei token va confrontato con i 1.280–1.792 attesi; si salva la mappa dei patch |
+| V10 | jina-embeddings-v3: licenza, embedding per token prima del pooling, adapter `retrieval.passage`, contesto di 8.192 token | Late chunking su un documento da 6K token: un vettore per blocco; la licenza va annotata nel report | → **attrezzata** (misura nella finestra GPU): `scripts/verifiche_embeddings.py --solo v10`, fixture `data/fixtures/doc6k.json` (7.421 token, 64 blocchi), pesi in cache + licenza letta da `runs/<data>-prepara-coda/piano.json`
+| V11 | PyLate con GTE-ModernColBERT | Indicizzazione e ricerca su 100 chunk | → **attrezzata** (misura nella finestra GPU): `scripts/verifiche_embeddings.py --solo v11`, fixture `data/fixtures/chunk100.jsonl` (100 blocchi reali) + 8 query con blocco atteso in cima
+| V12 | Qwen3-Embedding-0.6B e Qwen3-Reranker-0.6B: prompt e istruzioni corretti | Ricerca e rerank su 100 chunk, con un esempio noto in cima | → **attrezzata** (misura nella finestra GPU): `scripts/verifiche_embeddings.py --solo v12`; prompt documentati nel record (`Instruct: ...\nQuery:`, passaggi senza istruzione, rerank con logit yes/no)
+| V13 | Input visivo di Qwen3.5: processor, token visivi per pagina alla risoluzione scelta, corrispondenza tra token visivi e regioni della pagina | Una pagina: il conteggio dei token va confrontato con i 1.280–1.792 attesi; si salva la mappa dei patch | → **CHIUSA** in `runs/2026-11-23-visivo/REPORT.md`: processor `Qwen3VLProcessor`, patch 16, merge 2; **120 dpi → 1.364 token/pagina** (attesi 1.280–1.792; 96 dpi 875, 150 dpi 2.145), mappa dei patch salvata (`patch_map.json` + PNG con la griglia). Richiede `torchvision` (installato 0.26.0+cu128)
 
 - **Accettazione**: il report copre V1–V13. Ogni verifica fallita ha un'azione: un'alternativa o un aggiornamento della guida.
 
@@ -50,8 +50,8 @@ Ogni verifica produce una sezione in `runs/<data>-verifiche/REPORT.md`, con il c
   `resources/troncati/qwen-qwen3-5-0-8b-L{8,12,16}-bfloat16.pt` (802/960/1.119 MiB,
   `scripts/salva_troncati.py`, caricamento offline con `Backbone.da_copia`).
   Throughput registrato a 2.048 e 8.192 token per L ∈ {8,12,16} (`runs/2026-11-23-throughput-encode/`);
-  **8K/32K/128K/262K in coda**: la GPU e` occupata da un altro programma (23/24 GiB) e i
-  contesti lunghi richiedono memoria libera.
+  **8K/32K/128K/262K preparati nella coda** (`scripts/run_coda.py`, job `throughput`): il bench ha il gate
+  `--min-free-gib` e registra come `rinviata` la righe senza VRAM, mai numeri sporchi.
 
 ### M0-S1-T3 · Estrazione di testo e layout
 
@@ -89,6 +89,33 @@ Ogni verifica produce una sezione in `runs/<data>-verifiche/REPORT.md`, con il c
   (`runs/2026-11-23-norme-hidden-state/REPORT.md` e `norms.md`).
 
 ---
+
+### Coda GPU (la finestra sulla 3090 si usa cosi`)
+
+Preparazione **gia` fatta senza GPU** (`scripts/prepara_coda.py`, record
+`runs/<data>-prepara-coda/`): fixture `data/fixtures/` (100 chunk reali, documento da
+7.421 token con gli intervalli dei blocchi, 8 query con blocco atteso), prefetch in cache
+HF dei pesi di V10/V11/V12 con licenze annotate.
+
+Nella finestra libera, un solo comando:
+
+```
+python scripts/run_coda.py            # coda completa, con gate sulla VRAM libera
+python scripts/run_coda.py --solo throughput,kernel
+```
+
+| job | cosa chiude | soglia VRAM |
+| --- | --- | --- |
+| `throughput` | tabella 8K/32K/128K/262K per L ∈ {8,12,16} (sdpa **e** eager) + **V5** (262.144 token a L = 16, picco di memoria) | 20 GiB liberi |
+| `kernel` | V4, V5, V6, V7, V8 (confronti sdpa/eager, TOPS int8, PCIe sotto carico) | 8 GiB |
+| `embeddings` | V10, V11, V12 | 6 GiB |
+| `norme` | T4 con chunk 8.192 (tempo e memoria per 1M di token) | 12 GiB |
+| `visivo` | V13 (gia` chiusa; rigira su CPU) | 0 |
+| `bm25` | V9 (gia` chiusa; rigira su CPU) | 0 |
+
+Esce **0** se tutto gira, **3** se alcune righe sono state rinviate per VRAM (si rilegge il
+`runs/<data>-coda-gpu/REPORT.md`), **1** se un job e` fallito. Ogni job continua ad avere il
+suo record in `runs/` con `config.yaml` e `meta.json`.
 
 ---
 

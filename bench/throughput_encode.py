@@ -2,18 +2,19 @@
 """Throughput del forward troncato a L (criterio di M0-S1-T2).
 
 Criterio: "si registra il throughput in token/s a 8K, 32K, 128K e 262K token per
-L in {8, 12, 16}" (docs/fasi/M0-fondamenta.md). La tabella completa chiede la GPU
-libera e i kernel veloci di Gated DeltaNet (V4): le righe che non girano vengono
-registrate con il perche', non saltate in silenzio.
+L in {8, 12, 16}" (docs/fasi/M0-fondamenta.md). Le righe che non girano vengono
+registrate con il perche', non saltate in silenzio: `--min-free-gib` ferma la
+misura se la GPU e` occupata (altrimenti si misurano numeri sporchi).
 
 Uso::
 
-    python bench/throughput_encode.py                      # CPU/GPU auto, taglie corte
-    python bench/throughput_encode.py --device cuda --sizes 8192,32768,131072,262144
-    python bench/throughput_encode.py --L 8,12,16 --sizes 32768
+    python bench/throughput_encode.py --pianifica      # il piano, senza toccare la GPU
+    python bench/throughput_encode.py --device cuda --attn sdpa,eager \
+        --sizes 8192,32768,131072,262144 --L 8,12,16 --min-free-gib 20
 
 Scrive ``runs/<data>-throughput-encode/`` (config.yaml, meta.json, throughput.csv,
-throughput.json, REPORT.md).
+throughput.json, REPORT.md). Esce **3** se alcune righe sono state rinviate per
+mancanza di GPU libera.
 """
 
 from __future__ import annotations
@@ -35,12 +36,28 @@ for _p in (ROOT / "src", ROOT / "scripts"):
 
 import new_run  # noqa: E402
 
-# Taglie della tabella di M0-S1-T2; le lunghe necessitano i kernel FLA (V4).
+# Taglie della tabella di M0-S1-T2.
 TAGLIE_PIANO = (8192, 32768, 131072, 262144)
 MOTIVO_LUNGHE = (
-    "richiede GPU libera e i kernel veloci di Gated DeltaNet (V4): l'implementazione "
-    "di riferimento e` troppo lenta e consuma troppa memoria"
+    "non misurata: richiede la GPU libera (vedi --min-free-gib) e i kernel di V4; "
+    "l'implementazione di riferimento e` lenta e consuma troppa memoria"
 )
+
+
+def stima_gib(n_token: int, L: int, hidden: int, n_q: int, head_dim: int, impl: str) -> float:
+    """Stima grezza della memoria del forward, in GiB (per il gate e il piano).
+
+    - stato attivo: ``n_token * hidden * 2`` byte per layer vivo (punto 1);
+    - attention **eager**: la matrice ``n_q * n^2`` in fp16, che a 262K token esplode;
+    - attention **sdpa**: flash, memoria lineare in ``n`` (0,25 GiB a 262K).
+    """
+    attivo = n_token * hidden * 2 / 2**30
+    pesi = L * hidden * hidden * 12 * 2 / 2**30  # ~12*hidden^2 parametri/layer, bf16
+    if impl == "eager":
+        att = n_q * n_token * n_token * 2 / 2**30
+    else:
+        att = max(0.25, n_token * n_q * head_dim * 2 / 2**30)
+    return round(attivo + pesi + att, 2)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -52,6 +69,19 @@ def main(argv: list[str] | None = None) -> int:
         "--sizes",
         default="2048,8192",
         help="lunghezze in token (la tabella di S1 e` 8192,32768,131072,262144)",
+    )
+    p.add_argument("--attn", default="eager", help="impl di attenzione, es. sdpa,eager")
+    p.add_argument(
+        "--min-free-gib",
+        type=float,
+        default=0.0,
+        help="minimo di VRAM libera per misurare (0 = senza gate); le righe sotto soglia "
+        "vengono registrate come rinviate",
+    )
+    p.add_argument(
+        "--pianifica",
+        action="store_true",
+        help="stampa il piano con le stime di memoria e non tocca la GPU",
     )
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--reps", type=int, default=2)
@@ -66,6 +96,24 @@ def main(argv: list[str] | None = None) -> int:
     cfg = ar.config.load(ROOT / "configs", verbose=False)
     taglie = [int(x) for x in a.sizes.split(",") if x.strip()]
     livelli = [int(x) for x in a.L.split(",") if x.strip()]
+    impl_richieste = [x.strip() for x in a.attn.split(",") if x.strip()]
+    hidden = int(getattr(cfg.backbone, "hidden_size", 1024) or 1024)
+    n_q = cfg.backbone.attention.n_query_heads
+    head_dim = cfg.backbone.attention.head_dim
+
+    if a.pianifica:
+        print(f"piano: L {livelli} x taglie {taglie} x attn {impl_richieste}")
+        print("| L | token | attn | stima GiB |")
+        print("| --- | --- | --- | --- |")
+        for L in livelli:
+            for n in taglie:
+                for impl in impl_richieste:
+                    print(
+                        f"| {L} | {n} | {impl} | "
+                        f"{stima_gib(n, L, hidden, n_q, head_dim, impl)} |"
+                    )
+        print(f"gate: {a.min_free_gib} GiB di VRAM libera minima")
+        return 0
 
     device = a.device
     if device == "auto":
@@ -78,46 +126,88 @@ def main(argv: list[str] | None = None) -> int:
         "throughput-encode", config_dir=ROOT / "configs", runs_dir=a.runs_dir
     )
     righe: list[dict] = []
+    rinviate = 0
     for L in livelli:
-        cfg_L = dataclasses.replace(cfg.backbone, layer=L, attn_impl="eager")
-        t0 = time.perf_counter()
-        try:
-            bb = Backbone(cfg_L, device=None if device == "cpu" else "cuda")
-        except Exception as e:
-            righe.append({"L": L, "token": None, "esito": f"caricamento fallito: {e}"})
-            continue
-        if device == "cpu":
-            bb.model = bb.model.to("cpu")
-        carico = round(time.perf_counter() - t0, 1)
-        for n in taglie:
+        for impl in impl_richieste:
+            cfg_L = dataclasses.replace(cfg.backbone, layer=L, attn_impl=impl)
+            t0 = time.perf_counter()
             try:
-                mis = bb.throughput(n, device=device, reps=a.reps)
-                mis.update({"L": L, "secondi_caricamento": carico, "device": device, "esito": "ok"})
-                righe.append(mis)
-                print(f"L={L} {n} token: {mis['token_s']:,} token/s ({mis['secondi']} s)")
+                bb = Backbone(cfg_L, device=None if device == "cpu" else "cuda")
             except Exception as e:
                 righe.append(
-                    {
-                        "L": L,
-                        "token": n,
-                        "device": device,
-                        "esito": f"{type(e).__name__}: {str(e)[:160]}",
-                    }
+                    {"L": L, "attn": impl, "token": None, "esito": f"caricamento fallito: {e}"}
                 )
-                print(f"L={L} {n} token: FALLITO {type(e).__name__}")
-            finally:
-                if torch.cuda.is_available():
+                continue
+            if device == "cpu":
+                bb.model = bb.model.to("cpu")
+            carico = round(time.perf_counter() - t0, 1)
+            for n in taglie:
+                if torch.cuda.is_available() and str(device).startswith("cuda"):
                     torch.cuda.empty_cache()
-                    torch.cuda.reset_peak_memory_stats()
+                    libera_gib = torch.cuda.mem_get_info()[0] / 2**30
+                    richiesta = stima_gib(n, L, hidden, n_q, head_dim, impl)
+                    if libera_gib < max(a.min_free_gib, richiesta):
+                        rinviate += 1
+                        righe.append(
+                            {
+                                "L": L,
+                                "attn": impl,
+                                "token": n,
+                                "device": device,
+                                "esito": (
+                                    f"rinviata: {libera_gib:.1f} GiB liberi, ne servono "
+                                    f"~{richiesta} (gate {a.min_free_gib})"
+                                ),
+                            }
+                        )
+                        print(f"L={L} {impl} {n} token: RINVIATA ({libera_gib:.1f} GiB liberi)")
+                        continue
+                try:
+                    mis = bb.throughput(n, device=device, reps=a.reps)
+                    mis.update(
+                        {
+                            "L": L,
+                            "attn": impl,
+                            "secondi_caricamento": carico,
+                            "device": device,
+                            "esito": "ok",
+                        }
+                    )
+                    righe.append(mis)
+                    print(
+                        f"L={L} {impl} {n} token: {mis['token_s']:,} token/s "
+                        f"({mis['secondi']} s, {mis.get('picco_MiB', 0)} MiB)"
+                    )
+                except Exception as e:
+                    righe.append(
+                        {
+                            "L": L,
+                            "attn": impl,
+                            "token": n,
+                            "device": device,
+                            "esito": f"{type(e).__name__}: {str(e)[:160]}",
+                        }
+                    )
+                    print(f"L={L} {impl} {n} token: FALLITO {type(e).__name__}")
+                finally:
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                        torch.cuda.reset_peak_memory_stats()
+            bb.model.to("meta")
+            del bb
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     saltate = [
         {
             "L": L,
+            "attn": impl,
             "token": n,
             "device": device,
-            "esito": "non misurata: " + MOTIVO_LUNGHE,
+            "esito": MOTIVO_LUNGHE,
         }
         for L in livelli
+        for impl in impl_richieste
         for n in TAGLIE_PIANO
         if n not in taglie
     ]
@@ -139,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         + "\n",
         encoding="utf-8",
     )
-    colonne = ["L", "token", "device", "secondi", "token_s", "picco_MiB", "esito"]
+    colonne = ["L", "attn", "token", "device", "secondi", "token_s", "picco_MiB", "esito"]
     csv = [",".join(colonne)]
     for r in tutte:
         csv.append(",".join(str(r.get(c, "")) for c in colonne))
@@ -152,18 +242,19 @@ def main(argv: list[str] | None = None) -> int:
             [
                 "# Throughput del forward troncato (M0-S1-T2)",
                 "",
-                f"- comando: `python bench/throughput_encode.py --L {a.L} --sizes {a.sizes}`",
+                f"- comando: `python bench/throughput_encode.py --L {a.L} --sizes {a.sizes} "
+                f"--attn {a.attn} --min-free-gib {a.min_free_gib}`",
                 f"- commit `{new_run.git_commit(ROOT)}` | device: {device} | reps: {a.reps}",
                 f"- GPU: {new_run.gpu_description()}",
-                "- attn_impl: eager (i kernel veloci di Gated DeltaNet sono V4, non installati)",
-                f"- misure riuscite: {len(ok)} su {len(tutte)} righe",
+                f"- attn_impl: {a.attn} (kernel Gated DeltaNet = V4, non installati)",
+                f"- misure riuscite: {len(ok)} su {len(tutte)} righe; rinviate per GPU: {rinviate}",
                 "",
-                "| L | token | token/s | secondi | picco MiB | esito |",
-                "| --- | --- | --- | --- | --- | --- |",
+                "| L | attn | token | token/s | secondi | picco MiB | esito |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
             ]
             + [
-                f"| {r.get('L')} | {r.get('token')} | {r.get('token_s', '')} | "
-                f"{r.get('secondi', '')} | {r.get('picco_MiB', '')} | {r.get('esito')} |"
+                f"| {r.get('L')} | {r.get('attn', '')} | {r.get('token')} | {r.get('token_s', '')} "
+                f"| {r.get('secondi', '')} | {r.get('picco_MiB', '')} | {r.get('esito')} |"
                 for r in tutte
             ]
             + [
@@ -178,7 +269,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"report: {run_dir / 'REPORT.md'}")
     if best:
-        print(f"migliore: L={best['L']} {best['token']} token -> {best['token_s']:,} token/s")
+        print(
+            f"migliore: L={best['L']} {best.get('attn', '')} {best['token']} token "
+            f"-> {best['token_s']:,} token/s"
+        )
+    if rinviate:
+        print(f"rinviate per GPU occupata: {rinviate} righe (ripetere nella finestra libera)")
+        return 3
     return 0 if ok else 1
 
 

@@ -93,6 +93,10 @@ attention-retrieval/
 │   ├── verifiche_kernel.py# V4-V8: kernel, fallback, TOPS int8, PCIe
 │   ├── verifiche_bm25.py  # V9: bm25s + stemming italiano su 1.000 blocchi
 │   ├── salva_troncati.py  # M0-S1-T2: copia troncata del modello salvata in locale
+│   ├── verifiche_visivo.py # V13: processor visivo, token per pagina, mappa dei patch
+│   ├── verifiche_embeddings.py  # V10-V12: jina late chunking, PyLate, Qwen emb+rerank
+│   ├── prepara_coda.py    # fixture (100 chunk, doc 6K, query) + prefetch dei pesi
+│   ├── run_coda.py        # coda dei job GPU, con gate sulla VRAM libera
 │   └── new_run.py         # crea runs/<data>-<nome>/ con config.yaml e meta.json
 ├── bench/                   # benchmark di latenza e throughput
 │   ├── throughput_encode.py       # token/s e memoria dell'encode per L e numero di token

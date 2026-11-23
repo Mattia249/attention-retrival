@@ -4,3 +4,6 @@
 -r torch-cu128.txt
 transformers>=5.12
 accelerate
+torchvision   # processor visivo di Qwen3.5 (V13, M5-S14)
+peft   # adapter di jina-embeddings-v3 (V10)
+huggingface_hub   # prefetch dei pesi (scripts/prepara_coda.py)
