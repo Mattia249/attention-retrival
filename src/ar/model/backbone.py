@@ -13,6 +13,8 @@ I layer di attenzione piena sotto L, da V2, sono 3, 7, 11 (0-based) per L = 12.
 from __future__ import annotations
 
 import math
+import sys
+from pathlib import Path
 
 from ar.config import BackboneCfg
 
@@ -38,13 +40,27 @@ class Backbone:
         self.cfg = cfg
         self.L = cfg.layer
         impl = attn_impl or cfg.attn_impl
-        model = AutoModelForCausalLM.from_pretrained(
-            cfg.model,
+        kwargs = dict(
             revision=revision or cfg.revision or None,
             dtype=getattr(torch, cfg.dtype),
-            attn_implementation=impl,
             device_map=device,
         )
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                cfg.model, attn_implementation=impl, **kwargs
+            )
+        except (ImportError, ValueError) as errore:
+            # V5: su Windows/sm_86 FlashAttention 2 non si compila (CUDA 13.0 contro i
+            # binari cu128). Si cade su sdpa (backend flash dentro torch), poi eager.
+            impl = "sdpa" if impl != "sdpa" else "eager"
+            print(
+                f"[backbone] attn_impl '{self.cfg.attn_impl}' non disponibile: {errore}\n"
+                f"[backbone] si' usa '{impl}' (numero nel record di V5)",
+                file=sys.stderr,
+            )
+            model = AutoModelForCausalLM.from_pretrained(
+                cfg.model, attn_implementation=impl, **kwargs
+            )
         self.da_modello(model, cfg, attn_impl=impl)
 
     # ------------------------------------------------------------------ costruzione
@@ -97,6 +113,83 @@ class Backbone:
         self.norm_finale = norma
         for p in self.model.parameters():
             p.requires_grad_(False)
+
+    # ------------------------------------------------------------------ copia locale
+
+    def salva_copia(self, locale) -> Path:
+        """Scrive la copia troncata (pesi + cfg + metadati) in ``locale``.
+
+        Accettazione di M0-S1-T2: *copia troncata del modello salvata in locale*; docs/01
+        §Struttura: ``data/modelli`` = "la copia troncata del modello, usata dai job che
+        girano su un'altra macchina con la GPU". Il file si carica offline (V12).
+        """
+        import dataclasses
+
+        import torch
+
+        locale = Path(locale)
+        locale.parent.mkdir(parents=True, exist_ok=True)
+
+        # transformers installa hook di cattura dell'uscita sui moduli: le funzioni locali
+        # non si picklano. Si staccano per il salvataggio e si rimettono dopo; in carica-
+        # mento ``da_copia`` riapplica il proprio hook (``da_modello``).
+        hook_staccati: list[tuple] = []
+        for modulo in self.model.modules():
+            for attributo in ("_forward_hooks", "_forward_pre_hooks"):
+                tabella = getattr(modulo, attributo, None)
+                if tabella:
+                    hook_staccati.append((modulo, attributo, dict(tabella)))
+                    tabella.clear()
+        try:
+            torch.save(
+                {
+                    "modello": self.model,
+                    "L": self.L,
+                    "cfg": dataclasses.asdict(self.cfg),
+                    "attn_impl": self.attn_impl,
+                    "layers_attr": self.layers_attr,
+                    "parametri": self.parametri,
+                },
+                locale,
+            )
+        finally:
+            for modulo, attributo, tabella in hook_staccati:
+                getattr(modulo, attributo).update(tabella)
+        return locale
+
+    @classmethod
+    def da_copia(
+        cls,
+        locale,
+        *,
+        cfg=None,
+        device: str | None = None,
+        attn_impl: str | None = None,
+    ) -> Backbone:
+        """Carica una copia troncata salvata da :meth:`salva_copia`, senza rete."""
+        import dataclasses
+
+        import torch
+
+        from ar.config import AttentionFactsCfg, BackboneCfg
+
+        fardello = torch.load(Path(locale), map_location=device or "cpu", weights_only=False)
+        if cfg is None:
+            grezzo = dict(fardello["cfg"])
+            nomi = {f.name for f in dataclasses.fields(BackboneCfg)}
+            campi = {k: v for k, v in grezzo.items() if k in nomi}
+            if isinstance(campi.get("attention"), dict):
+                campi["attention"] = AttentionFactsCfg(**campi["attention"])
+            cfg = BackboneCfg(**campi)
+        oggetto = cls.__new__(cls)
+        oggetto.da_modello(
+            fardello["modello"],
+            cfg,
+            attn_impl=attn_impl or fardello.get("attn_impl") or "eager",
+        )
+        if device:
+            oggetto.model.to(device)
+        return oggetto
 
     @staticmethod
     def _localizza_layer(model, layers_attr: str):

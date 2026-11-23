@@ -15,5 +15,11 @@ __pycache__/
 *.egg-info/
 .cache/
 wandb/
+# Pesi e copie troncate del modello (resources/, docs/01): si rigenerano con
+# scripts/salva_troncati.py, quindi non si versionano
+resources/*.pt
+resources/**/*.pt
+!resources/.gitkeep
+
 .DS_Store
 *.log

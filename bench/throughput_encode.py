@@ -25,6 +25,9 @@ import sys
 import time
 from pathlib import Path
 
+if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 ROOT = Path(__file__).resolve().parents[1]
 for _p in (ROOT / "src", ROOT / "scripts"):
     if str(_p) not in sys.path:

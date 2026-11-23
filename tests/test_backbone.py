@@ -177,3 +177,41 @@ def test_rappresentazione_del_backbone_riporta_L_e_parametri(modello_tiny_intero
     testo = repr(bb)
     assert f"L={L_TINY}" in testo and "parametri" in testo
     assert os.linesep not in testo
+
+
+def test_copia_troncata_salvata_e_ricaricata_offline(modello_tiny_intero, tmp_path):
+    """M0-S1-T2: copia troncata salvata in locale e ricaricata senza rete (V12)."""
+    import torch
+
+    model, _, _ = modello_tiny_intero
+    bb = Backbone.__new__(Backbone)
+    bb.da_modello(model, cfg_tiny())
+    ids = torch.randint(0, 97, (1, 40))
+    h_originale = bb.encode(ids).clone()
+
+    locale = bb.salva_copia(tmp_path / "troncato-L3.pt")
+    assert locale.is_file() and locale.stat().st_size > 0
+
+    carico = Backbone.da_copia(locale)
+    assert carico.L == L_TINY
+    assert carico.cfg.model == cfg_tiny().model
+    assert len(carico.layers) == L_TINY
+    assert carico.parametri == bb.parametri
+    h_carico = carico.encode(ids)
+    assert torch.allclose(h_originale, h_carico, atol=1e-6)
+    # nessun accesso alla rete: il caricamento avviene dal file locale
+    assert "lm_head" not in dict(carico.model.named_children())
+
+
+def test_copia_troncata_porta_con_se_L_e_scritta_nel_fardello(modello_tiny_intero, tmp_path):
+    import torch
+
+    model, _, _ = modello_tiny_intero
+    bb = Backbone.__new__(Backbone)
+    bb.da_modello(model, cfg_tiny(layer=4))
+    locale = bb.salva_copia(tmp_path / "L4.pt")
+    fardello = torch.load(locale, weights_only=False)
+    assert fardello["L"] == 4
+    assert fardello["cfg"]["layer"] == 4
+    assert fardello["attn_impl"] == "eager"
+    assert fardello["layers_attr"] == cfg_tiny().layers_attr

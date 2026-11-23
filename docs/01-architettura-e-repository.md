@@ -38,6 +38,7 @@ attention-retrieval/
 ├── src/ar/
 │   ├── types.py             # dataclass condivise (sotto)
 │   ├── config.py            # caricamento e validazione delle config
+│   ├── paths.py           # percorsi di data/, resources/, runs/ (env AR_DATI/AR_RISORSE/AR_RUNS)
 │   ├── model/
 │   │   ├── backbone.py      # caricamento, troncamento a L, encode, cache del prefisso
 │   │   └── attention.py     # ricalcolo dell'attenzione delle righe di query (teacher, stadio 2)
@@ -86,10 +87,20 @@ attention-retrieval/
 │       ├── runner.py        # esegue un sistema su un set e salva il record
 │       └── baselines/       # bm25.py, chunk_rag.py, late_chunking.py, colbert.py, qrretriever.py
 ├── scripts/                 # entry point da riga di comando (ingest, search, train, eval, bench)
+│   ├── extract_corpus.py  # M0-S1-T3: estrae il corpus, scrive blocks/words parquet e i conteggi
+│   ├── show_blocks.py     # M0-S1-T3: pagina renderizzata con i riquadri dei blocchi
+│   ├── verify_v1_v3.py    # V1-V3: fatti del modello misurati sul modello reale
+│   ├── verifiche_kernel.py# V4-V8: kernel, fallback, TOPS int8, PCIe
+│   ├── verifiche_bm25.py  # V9: bm25s + stemming italiano su 1.000 blocchi
+│   ├── salva_troncati.py  # M0-S1-T2: copia troncata del modello salvata in locale
+│   └── new_run.py         # crea runs/<data>-<nome>/ con config.yaml e meta.json
 ├── bench/                   # benchmark di latenza e throughput
+│   ├── throughput_encode.py       # token/s e memoria dell'encode per L e numero di token
+│   └── norme_hidden_state.py      # M0-S1-T4: norme per L e per categoria di token
 ├── tests/                   # unit test e test numerici
 ├── data/                    # NON versionata: PDF, set di valutazione, dati sintetici
 ├── index/                   # NON versionata: indici versionati
+├── resources/               # pesi e tokenizer dell'indicizzatore, copie troncate (V12)
 └── runs/                    # NON versionata: record degli esperimenti
 ```
 
@@ -170,6 +181,16 @@ class Backbone:
 
     def full_attention_layers(self) -> list[int]:
         """Indici dei layer di attenzione piena fino a L (V2 CHIUSA: 3, 7, 11, 15, 19, 23 in 0-based)."""
+
+    def salva_copia(self, locale) -> Path:
+        """Scrive la copia troncata (pesi + cfg) usata dai job sulla GPU (M0-S1-T2)."""
+
+    @classmethod
+    def da_copia(cls, locale, *, cfg=None, device=None, attn_impl=None) -> Backbone:
+        """Carica la copia troncata salvata da salva_copia, senza rete (V12)."""
+
+    # V5: se attn_implementation "flash_attention_2" non e' disponibile (su Windows non
+    # si compila) il costruttore ripiega su "sdpa" e poi su "eager", e lo stampa.
 ```
 
 ### `ar.model.attention` (M1)

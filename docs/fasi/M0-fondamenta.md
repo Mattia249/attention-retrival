@@ -25,12 +25,12 @@ Ogni verifica produce una sezione in `runs/<data>-verifiche/REPORT.md`, con il c
 | V1 | Classe Hugging Face di Qwen3.5-0.8B, versione minima di `transformers`, percorso dell'attributo dei decoder layer, separazione tra modello linguistico e torre visiva | Caricamento, `print(model)`, forward solo testo; il percorso dei layer va scritto in `configs/backbone.yaml` | → **CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md`: `Qwen3_5ForCausalLM` (`AutoModelForCausalLM`), `model.layers`, transformers >= 5.12, torri separate
 | V2 | Quali layer sono di attenzione piena: il piano li indica come 4, 8, 12, 16, 20, 24 contati da 1 | Lettura del campo della config che descrive il tipo di layer; un test confronta la lista con il piano | → **CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md`: `text_config.layer_types` = 4, 8, 12, 16, 20, 24 contati da 1 (coincide)
 | V3 | Struttura dell'attenzione: norme su q e k, RoPE (parziale o no), gate di output, mappa GQA da 8 teste Q a 2 teste KV, head_dim 256 | Ricalcolo a mano dell'attenzione delle ultime n_q righe; deve coincidere con l'output eager del modulo (tolleranza 1e-2 in bf16) | → **CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md`: GQA 8Q/2KV, head_dim 256, RoPE parziale 25%, gate di output presente, RMSNorm (1 + w); test numerico verde
-| V4 | Kernel veloci di Gated DeltaNet (pacchetti e se sono necessari) | Forward di 32K token con e senza i kernel; si registrano tempo e messaggi di fallback |
-| V5 | FlashAttention 2 su sm_86 con il modello; memoria a 262K token fino a L | Forward di 262.144 token fino a L = 16 senza OOM; si registra il picco di memoria video |
-| V6 | `torch._int_mm`: vincoli di forma e throughput sulla 3090 | Benchmark che riporta i TOPS misurati, da confrontare con i ~284 teorici citati a memoria |
-| V7 | `tl.dot` int8 con accumulo int32 in Triton su sm_86 | Kernel minimo uguale a `torch._int_mm` su matrici casuali |
-| V8 | Larghezza e generazione del link PCIe dopo il cambio di scheda madre | `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current --format=csv` sotto carico, più una copia host → device di 1 GB da memoria pinned (GB/s) |
-| V9 | `bm25s` con stemming italiano | Indice di 1.000 blocchi; "rimborsi" trova "rimborso" |
+| V4 | Kernel veloci di Gated DeltaNet (pacchetti e se sono necessari) | Forward di 32K token con e senza i kernel; si registrano tempo e messaggi di fallback | → **APERTA, fallback registrato** in `runs/2026-11-23-verifiche/REPORT.md` + `kernel.json`: `flash-linear-attention` e `causal_conv1d` non si compilano su Windows (CUDA 13.0 contro i binari torch cu128); transformers usa l'**implementazione PyTorch di riferimento** (12.800 token/s a L = 12 con sdpa su un forward da 50K token)
+| V5 | FlashAttention 2 su sm_86 con il modello; memoria a 262K token fino a L | Forward di 262.144 token fino a L = 16 senza OOM; si registra il picco di memoria video | → **APERTA, fallback registrato** in `runs/2026-11-23-verifiche/REPORT.md`: `flash-attn` non si installa (CUDA 13.0 di sistema contro torch cu128); si usa **sdpa** (2.048 token: 14.072 token/s; 8.192: 8.997; picco 6,1 GiB). **eager e` piu` veloce** (20.006 e 15.097 token/s) e resta l'implementazione dei record; la prova a 262.144 token resta da fare
+| V6 | `torch._int_mm`: vincoli di forma e throughput sulla 3090 | Benchmark che riporta i TOPS misurati, da confrontare con i ~284 teorici citati a memoria | → **CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md`: `torch._int_mm` 8192³ = **61,6 TOPS**, fp16 = **64,0 TFLOPS** (rapporto 0,96x, ~22% dei ~284 teorici) → **l'indicizzatore int8 non conviene**, si usa fp16/bf16 (docs/05)
+| V7 | `tl.dot` int8 con accumulo int32 in Triton su sm_86 | Kernel minimo uguale a `torch._int_mm` su matrici casuali | → **APERTA, via libera registrato**: `triton-windows 3.9.0` compila e gira su Windows (kernel con interi verificato uguale a torch); il matmul `tl.dot` int8 si misura in M4-S10-T1
+| V8 | Larghezza e generazione del link PCIe dopo il cambio di scheda madre | `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current --format=csv` sotto carico, più una copia host → device di 1 GB da memoria pinned (GB/s) | → **APERTA, baseline registrato**: link gen 4 x16 (max 4 x16); copia pinned da 1 GiB a **10,2 GiB/s** a GPU libera e 4,1 GiB/s con la GPU occupata. Si rifa` dopo il cambio di scheda madre
+| V9 | `bm25s` con stemming italiano | Indice di 1.000 blocchi; "rimborsi" trova "rimborso" | → **CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md` + `bm25.json`: 1.000 blocchi reali indicizzati con bm25s 0.3.16 + Stemmer(italian); "rimborsi" trova il blocco con "rimborso" in **posizione 0** con lo stemmer, in posizione 1 senza (solo parole di contesto)
 | V10 | jina-embeddings-v3: licenza, embedding per token prima del pooling, adapter `retrieval.passage`, contesto di 8.192 token | Late chunking su un documento da 6K token: un vettore per blocco; la licenza va annotata nel report |
 | V11 | PyLate con GTE-ModernColBERT | Indicizzazione e ricerca su 100 chunk |
 | V12 | Qwen3-Embedding-0.6B e Qwen3-Reranker-0.6B: prompt e istruzioni corretti | Ricerca e rerank su 100 chunk, con un esempio noto in cima |
@@ -45,6 +45,14 @@ Ogni verifica produce una sezione in `runs/<data>-verifiche/REPORT.md`, con il c
   - Su un input di 2K token, l'output di `encode` coincide con `hidden_states[L]` del modello intero (`output_hidden_states=True`), con tolleranza bf16.
   - Si registra il throughput in token/s a 8K, 32K, 128K e 262K token per L ∈ {8, 12, 16}.
 
+- **Stato: FATTO in parte.** `encode` coincide con `hidden_states[12]` sul modello reale
+  (test `pytest -m slow`, `runs/2026-11-23-verifiche/`); **copia troncata salvata in locale**:
+  `resources/troncati/qwen-qwen3-5-0-8b-L{8,12,16}-bfloat16.pt` (802/960/1.119 MiB,
+  `scripts/salva_troncati.py`, caricamento offline con `Backbone.da_copia`).
+  Throughput registrato a 2.048 e 8.192 token per L ∈ {8,12,16} (`runs/2026-11-23-throughput-encode/`);
+  **8K/32K/128K/262K in coda**: la GPU e` occupata da un altro programma (23/24 GiB) e i
+  contesti lunghi richiedono memoria libera.
+
 ### M0-S1-T3 · Estrazione di testo e layout
 
 - `ar.ingest.extract`: testo in ordine di lettura e bbox per parola con PyMuPDF; blocchi dal tuo modello di layout tramite l'interfaccia `LayoutModel.predict(page)`.
@@ -53,6 +61,14 @@ Ogni verifica produce una sezione in `runs/<data>-verifiche/REPORT.md`, con il c
 - **Accettazione**:
   - Su 5 PDF diversi (uno con tabelle e uno con figure), `blocks.parquet` è valido.
   - Il testo di ogni blocco, letto con `char_start:char_end`, corrisponde al contenuto del riquadro (controllo visivo su 3 pagine per PDF).
+
+- **Stato: FATTO** (`ar/ingest/extract.py`, `scripts/extract_corpus.py`, `scripts/show_blocks.py`).
+  Corpus di sviluppo = 31 PDF Wikipedia (`data/raw/wikipedia/`, 1.032 pagine): **10.850 blocchi,
+  31/31 documenti validi**, 1.330.415 token, tabelle (`table` + `table_row`) e figure rilevate,
+  offset di carattere non sovrapposti, `text[char_start:char_end]` = testo del riquadro
+  (`runs/2026-11-23-estrazione/REPORT.md`). Il modello di layout dell'utente si aggancia
+  a `LayoutModel.predict(page)`; `PyMuPdfLayout` e` l'implementazione di partenza.
+  Test: `tests/test_extract.py` (PDF sintetici a due colonne, tabella, figura + corpus).
 
 ### M0-S1-T4 · Norme degli hidden state
 
@@ -63,7 +79,31 @@ Ogni verifica produce una sezione in `runs/<data>-verifiche/REPORT.md`, con il c
 
   Il report decide il default di `index.exclude` per M2.
 
+- **Stato: FATTO** (`bench/norme_hidden_state.py`, 1.000.000 token × L ∈ {8, 12, 16}).
+  Mediana della norma **1,979 / 2,102 / 3,80**; token sotto 0,5·mediana **0,0%** a tutti e tre
+  i layer; 0,1% dei token sopra il 99,9° percentile (categoria: `altro`, `primo token`,
+  `stopword`, `punteggiatura`; la categoria `newline` e` vuota perche` il tokenizer Qwen non
+  emette token di solo newline). Codifica: 1M token in 33-58 s (19.200 token/s a L = 8,
+  chunk 2.048, picco 1,4 GiB). **Decisione: `index.exclude` si applica solo alle query**,
+  perche` sul corpus l'arbitrato sulla norma non esclude nulla
+  (`runs/2026-11-23-norme-hidden-state/REPORT.md` e `norms.md`).
+
 ---
+
+---
+
+## Decisioni chiuse in anticipo (anticipa M0-S5-T3)
+
+Ogni decisione ha il numero nel record citato; la guida viene aggiornata qui, non nei default sparsi (docs/05).
+
+| Decisione | Esito | Numero / record |
+| --- | --- | --- |
+| Indicizzatore int8 o fp16 (M4-S10-T1) | **fp16/bf16**: int8 non da` guadagno | `torch._int_mm` 61,6 TOPS vs fp16 64,0 TFLOPS (0,96x), `runs/2026-11-23-verifiche/` |
+| `index.exclude` per il corpus (M2-S7-T4) | **solo le query**: sull'astratto non esclude nulla | 0,0% dei token sotto 0,5·mediana a L = 8/12/16, `runs/2026-11-23-norme-hidden-state/` |
+| `attn_implementation` | **sdpa** (fallback: eager); flash-attn non si installa su Windows | sdpa 14.072 vs eager 20.006 token/s a 2.048 token, `runs/2026-11-23-verifiche/` |
+| Modello di layout (M0-S1-T3) | **`PyMuPdfLayout`** (geometria PyMuPDF) come base, modello dell'utente dietro `LayoutModel.predict(page)` | 10.850 blocchi su 1.032 pagine, 31/31 validi, `runs/2026-11-23-estrazione/` |
+| `doc_id` dei documenti | SHA-256 dei byte del PDF, primi 16 caratteri (docs/02) | `ar.ingest.extract.doc_id_per_path`, 31/31 pari al manifest |
+| Layer L di partenza | **12** (3 layer di attenzione piena: 3, 7, 11) | V2 e `configs/backbone.yaml`; encode = `hidden_states[12]` |
 
 ## S2 · Set di valutazione e metriche
 
