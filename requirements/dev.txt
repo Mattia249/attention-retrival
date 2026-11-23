@@ -1,0 +1,5 @@
+# Attrezzo di sviluppo: pytest, hypothesis (test basati su proprieta`), ruff.
+-r base.txt
+pytest>=8
+hypothesis>=6.100
+ruff>=0.6

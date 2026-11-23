@@ -1,0 +1,19 @@
+# Dati e artefatti: MAI versionati (docs/01-architettura-e-repository.md)
+data/
+index/
+runs/
+hidden/
+ckpt/
+
+# Ambiente
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.cache/
+wandb/
+.DS_Store
+*.log

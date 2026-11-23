@@ -1,0 +1,23 @@
+# Parametri del backbone (Qwen3.5-0.8B congelato, troncato a L).
+# Default di riferimento: docs/05-numeri-di-riferimento.md §1
+# I valori qui sono copiati da quel file: se un numero cambia, cambia prima lì.
+
+model: Qwen/Qwen3.5-0.8B
+revision: ""                # hash del commit su Hugging Face, da annotare nel manifest (V1)
+layer: 12                   # L. Ablation: 8, 16. Scelta preliminare in M1-S5-T3.
+dtype: bfloat16
+attn_impl: flash_attention_2   # fallback: sdpa, eager (V5)
+max_tokens_per_pass: 262144
+long_doc_window: 200000     # documenti oltre la finestra (ar.ingest.windows)
+long_doc_overlap: 4096
+hidden_size: 1024
+
+# DA VERIFICARE V1: percorso dell'attributo dei decoder layer e separazione
+# tra modello linguistico e torre visiva. Finché V1 non è chiuso questo è un'ipotesi.
+layers_attr: "model.language_model.layers"
+full_attention_layers: [3, 7, 11, 15, 19, 23]   # indici 0-based (DA VERIFICARE V2)
+# Il piano li indica come 4, 8, 12, 16, 20, 24 contati da 1.
+
+vision:
+  enabled: false            # M5
+  token_per_page: [1280, 1792]   # attesi, da confermare in V13

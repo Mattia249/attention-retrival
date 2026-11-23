@@ -1,0 +1,6 @@
+# Modello: transformers deve conoscere qwen3_5 (verifica V1).
+# Le baseline (sentence-transformers, pylate, bm25s, streamlit per l'annotatore)
+# si aggiungono nei loro sprint: V9-V12, M0-S2-T2.
+-r torch-cu128.txt
+transformers>=5.12
+accelerate

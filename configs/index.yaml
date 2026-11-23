@@ -1,0 +1,15 @@
+# Indice su disco: quantizzazione, token esclusi, shard (ar/index/, M2).
+# Default: docs/05-numeri-di-riferimento.md §1 e §5; formato: docs/02-formati-dati.md
+
+quant: int8_per_channel     # alternative: int4, pq32x8, centroid_1bit
+calibration_tokens: 2000000 # campione per le scale per canale (M2-S6-T3)
+exclude: [bos, template, page_marker, empty_line]
+# Ablation: + norm_outlier (sopra il 99,9° percentile); il default lo decide il
+# report delle norme di M0-S1-T4.
+
+max_tokens_per_shard: 67108864      # 2^26 (docs/02: un documento non attraversa due shard)
+tokens_per_shard_target: 10000000   # in pratica uno shard ogni ~10M token
+
+# Hidden state per lo sviluppo (M2-S6-T4): servono a riproiettare senza rifare il forward.
+keep_hidden_states: true
+hidden_layers: [8, 12, 16]

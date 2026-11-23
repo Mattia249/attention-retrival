@@ -1,0 +1,16 @@
+# Indexer head: proiezioni di query, key e pesi (ar/indexer/head.py, M3).
+# Default: docs/05-numeri-di-riferimento.md §1. Le colonne "ablation" si esplorano in M3.
+
+query_heads: 16             # H_I. Ablation: 4, 8
+dim: 128                    # d_I. Ablation: 64
+key_norm: rmsnorm           # Ablation: rmsnorm+l2
+activation: relu            # Ablation: linear
+key_mlp: false              # Ablation: MLP da ~1M parametri
+position: nope              # Ablation: key dopo la RoPE (solo in M1-S5-T2)
+
+# Indexer provvisorio di M2 (ar/indexer/provisional.py): key = k della testa KV della
+# migliore QRHead; query = q delle QRHead di quel layer che condividono quella testa KV.
+provisional:
+  layer: null               # deciso in M1-S5-T3
+  kv_head: null
+  use_rope_keys: false      # esito dell'ablation pre/post RoPE di M1-S5-T2

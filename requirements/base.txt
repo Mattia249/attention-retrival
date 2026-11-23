@@ -1,0 +1,6 @@
+# Dipendenze di base (test, config, estrazione PDF).
+# Nota: i numeri di default stanno solo in docs/05-numeri-di-riferimento.md.
+numpy>=1.26
+pyyaml>=6.0
+pyarrow>=15
+pymupdf>=1.24

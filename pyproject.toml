@@ -1,0 +1,52 @@
+# Pacchetto `ar` (attention-retrieval).
+# Struttura e contratti: docs/01-architettura-e-repository.md
+# Numeri di default: docs/05-numeri-di-riferimento.md (unico file che contiene i numeri)
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ar"
+version = "0.1.0"
+description = "Retrieval chunk-free sull'attenzione di un modello piccolo (Qwen3.5-0.8B)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "pyarrow>=15",
+    "pymupdf>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "hypothesis>=6.100",
+    "ruff>=0.6",
+]
+# torch va installato dal wheel index CUDA (vedi requirements/torch-cu128.txt):
+# uv pip install -r requirements/torch-cu128.txt
+ml = [
+    "transformers>=5.12",   # supporta qwen3_5 (V1)
+    "sentence-transformers",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "gpu: test che richiede una GPU libera (V4-V8)",
+    "slow: test lento, saltato di default in CI locale",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "scripts"]
+extend-exclude = ["data", "index", "runs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
