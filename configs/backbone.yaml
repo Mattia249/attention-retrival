@@ -1,23 +1,47 @@
 # Parametri del backbone (Qwen3.5-0.8B congelato, troncato a L).
 # Default di riferimento: docs/05-numeri-di-riferimento.md §1
-# I valori qui sono copiati da quel file: se un numero cambia, cambia prima lì.
+# I valori di progetto qui sotto sono copiati da quel file: se un numero cambia, cambia prima lì.
+# La sezione `attention` riporta FATTI DEL MODELLO misurati nelle verifiche V1 e V3:
+# non sono scelte di progetto e quindi non stanno in docs/05.
 
 model: Qwen/Qwen3.5-0.8B
-revision: ""                # hash del commit su Hugging Face, da annotare nel manifest (V1)
+revision: 2fc06364715b967f1860aea9cf38778875588b17   # commit HF del checkpoint (annotato in V1)
 layer: 12                   # L. Ablation: 8, 16. Scelta preliminare in M1-S5-T3.
 dtype: bfloat16
-attn_impl: flash_attention_2   # fallback: sdpa, eager (V5)
+attn_impl: flash_attention_2   # fallback: sdpa, eager (V5 ancora aperta)
 max_tokens_per_pass: 262144
 long_doc_window: 200000     # documenti oltre la finestra (ar.ingest.windows)
 long_doc_overlap: 4096
 hidden_size: 1024
 
-# DA VERIFICARE V1: percorso dell'attributo dei decoder layer e separazione
-# tra modello linguistico e torre visiva. Finché V1 non è chiuso questo è un'ipotesi.
-layers_attr: "model.language_model.layers"
-full_attention_layers: [3, 7, 11, 15, 19, 23]   # indici 0-based (DA VERIFICARE V2)
-# Il piano li indica come 4, 8, 12, 16, 20, 24 contati da 1.
+# V1 CHIUSA (runs/2026-11-23-verifiche/REPORT.md). Classi Hugging Face:
+#   AutoModelForCausalLM         -> Qwen3_5ForCausalLM            (solo testo: il backbone)
+#   AutoModelForImageTextToText  -> Qwen3_5ForConditionalGeneration (multimodale: M5, V13)
+# Il checkpoint e` multimodale e le due torri sono separate (model.visual, model.language_model).
+# transformers minima: 5.12 (qwen3_5 e` entrato in transformers il 2026-02-09).
+layers_attr: "model.layers"                          # percorso dei decoder layer del backbone
+layers_attr_multimodale: "model.language_model.layers"   # percorso nel modello completo (M5)
+torre_visiva: "model.visual"                         # torre visiva, da congelare in M5
+
+# V2 CHIUSA: campo letto text_config.layer_types. Attenzione piena = 4, 8, 12, 16, 20, 24
+# contati da 1, cioe` [3, 7, 11, 15, 19, 23] 0-based: coincide con il piano.
+# Gli altri 18 layer sono Gated DeltaNet (attenzione lineare). Sotto L=12: 3, 7, 11.
+full_attention_layers: [3, 7, 11, 15, 19, 23]
+
+# V3 CHIUSA: struttura dell'attenzione (misurata, non ipotizzata).
+attention:
+  head_dim: 256
+  n_query_heads: 8
+  n_kv_heads: 2
+  o_proj_in: 2048                 # head_dim * n_query_heads
+  partial_rotary_factor: 0.25     # RoPE PARZIALE
+  rope_rotated_channels: 64       # head_dim * partial_rotary_factor
+  output_gate: true               # attn_output * sigmoid(gate), applicato prima di o_proj
+  qkv_fused_gate: true            # q_proj emette q e gate in un'unica proiezione (out = 2 * hd * n_q)
+  norm_weight_one_plus: true      # RMSNorm con peso (1 + w), peso inizializzato a zero
+  q_norm_on_head_dim: true        # norme su q e k sulla dimensione di testa, non su hidden
+  verificato_in: runs/2026-11-23-verifiche/REPORT.md
 
 vision:
-  enabled: false            # M5
-  token_per_page: [1280, 1792]   # attesi, da confermare in V13
+  enabled: false                  # M5
+  token_per_page: [1280, 1792]    # attesi; V13 ancora aperta (processor non provato)

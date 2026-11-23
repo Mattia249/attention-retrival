@@ -54,6 +54,28 @@ class VisionCfg:
 
 
 @dataclass(frozen=True)
+class AttentionFactsCfg:
+    """Fatti del modello misurati in V1 e V3 (non sono scelte di progetto)."""
+
+    head_dim: int
+    n_query_heads: int
+    n_kv_heads: int
+    o_proj_in: int
+    partial_rotary_factor: float
+    rope_rotated_channels: int
+    output_gate: bool
+    qkv_fused_gate: bool
+    norm_weight_one_plus: bool
+    q_norm_on_head_dim: bool
+    verificato_in: str
+
+    @property
+    def gqa_groups(self) -> int:
+        """La testa Q h usa la testa KV ``h // gqa_groups`` (M1-S4-T1)."""
+        return self.n_query_heads // self.n_kv_heads
+
+
+@dataclass(frozen=True)
 class BackboneCfg:
     model: str
     revision: str
@@ -65,7 +87,10 @@ class BackboneCfg:
     long_doc_overlap: int
     hidden_size: int
     layers_attr: str
+    layers_attr_multimodale: str
+    torre_visiva: str
     full_attention_layers: tuple[int, ...]
+    attention: AttentionFactsCfg
     vision: VisionCfg
 
 
@@ -434,6 +459,27 @@ def validate(cfg: ResolvedConfig) -> None:
         raise ConfigError(f"backbone.attn_impl={b.attn_impl}: ammessi {sorted(ATTN_IMPL)}")
     if not b.layers_attr:
         raise ConfigError("backbone.layers_attr vuoto: è l'ipotesi della V1, va compilata")
+    if not b.layers_attr_multimodale or not b.torre_visiva:
+        raise ConfigError(
+            "backbone.layers_attr_multimodale e torre_visiva servono a M5 (modello completo)"
+        )
+    att = b.attention
+    if att.n_kv_heads <= 0 or att.n_query_heads % att.n_kv_heads:
+        raise ConfigError("attention.n_query_heads deve essere multiplo di attention.n_kv_heads")
+    if att.head_dim * att.n_query_heads != att.o_proj_in:
+        raise ConfigError(
+            f"attention.o_proj_in={att.o_proj_in} deve essere head_dim * n_query_heads "
+            f"= {att.head_dim * att.n_query_heads} (misurato in V1)"
+        )
+    if not 0.0 < att.partial_rotary_factor <= 1.0:
+        raise ConfigError("attention.partial_rotary_factor deve stare in (0, 1]")
+    if att.rope_rotated_channels != int(att.head_dim * att.partial_rotary_factor):
+        raise ConfigError(
+            f"attention.rope_rotated_channels={att.rope_rotated_channels} non coincide con "
+            "head_dim * partial_rotary_factor (RoPE parziale, misurata in V3)"
+        )
+    if not att.verificato_in:
+        raise ConfigError("attention.verificato_in: indicare il record delle verifiche V1/V3")
     if not b.full_attention_layers:
         raise ConfigError("backbone.full_attention_layers vuoto (V2)")
     if list(b.full_attention_layers) != sorted(set(b.full_attention_layers)):

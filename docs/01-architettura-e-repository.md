@@ -154,7 +154,8 @@ Le firme sono il contratto. I corpi si scrivono nelle fasi indicate.
 class Backbone:
     def __init__(self, cfg: BackboneConfig): ...
         # carica Qwen3.5-0.8B in bf16, attn_impl "flash_attention_2" (sm_86 ok)
-        # tronca i decoder layer a L: nome dell'attributo DA VERIFICARE (V1)
+        # tronca i decoder layer a L. V1 CHIUSA: attributo = model.layers (solo testo);
+        # nel modello completo multimodale e` model.language_model.layers, torre visiva model.visual
 
     def encode(self, input_ids: Tensor, *, pixel_values: Tensor | None = None,
                image_grid: Tensor | None = None) -> Tensor:
@@ -168,7 +169,7 @@ class Backbone:
         """Hidden state al layer L dei soli token nuovi, condizionati sul prefisso."""
 
     def full_attention_layers(self) -> list[int]:
-        """Indici dei layer di attenzione piena fino a L (dal config, DA VERIFICARE in V2)."""
+        """Indici dei layer di attenzione piena fino a L (V2 CHIUSA: 3, 7, 11, 15, 19, 23 in 0-based)."""
 ```
 
 ### `ar.model.attention` (M1)
@@ -183,6 +184,8 @@ def query_rows_attention(backbone: Backbone, context_ids: Tensor, query_ids: Ten
 ```
 
 Test obbligatorio (V3): sulle ultime n_q righe, `softmax(q kᵀ / √d) v` ricalcolato a mano deve coincidere con l'output del modulo in modalità eager (prima del gate di output, se presente), con tolleranza 1e-2 in bf16.
+
+> **V3 CHIUSA** in `runs/2026-11-23-verifiche/REPORT.md`. Fatti misurati: `Qwen3_5Attention` con 8 teste Q e 2 teste KV (gruppi 4, testa Q h → testa KV h // 4), head_dim 256, **RoPE parziale** (64 canali su 256), **gate di output** `attn_output * sigmoid(gate)` applicato prima di `o_proj`, norme su q e k sulla dimensione di testa con peso **(1 + w)** e prodotto in fp32. Il test e` verde in bf16 e in fp32; un'implementazione ingenua della norma da` errore relativo ~0,6, quindi la forma esatta va replicata in `ar.model.attention`.
 
 ### `ar.teacher` (M1, M3)
 
@@ -308,7 +311,7 @@ I valori di default sono quelli di [05-numeri-di-riferimento.md §1](05-numeri-d
 
 | Pacchetto | Uso | Stato |
 | --- | --- | --- |
-| `torch` (CUDA 12.x), `transformers` | Backbone, indexer | Versione che supporta Qwen3.5: DA VERIFICARE (V1) |
+| `torch` (CUDA 12.x), `transformers` | Backbone, indexer | V1 CHIUSA: `transformers >= 5.12` (`qwen3_5`); misurato con 5.24 e torch 2.11+cu128 su sm_86 |
 | `flash-attn` 2.x | Attenzione piena, sm_86 | DA VERIFICARE con il modello (V5) |
 | `flash-linear-attention`, `causal-conv1d` | Kernel veloci di Gated DeltaNet | Nomi e necessità DA VERIFICARE (V4) |
 | `triton` | Kernel fuso dello stadio 1 | int8 `tl.dot` su Ampere DA VERIFICARE (V7) |

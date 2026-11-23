@@ -1,39 +1,205 @@
-"""Backbone Qwen3.5-0.8B congelato, troncato a L.
+"""Backbone Qwen3.5-0.8B congelato, troncato a L, senza LM head.
 
-Fase: M0-S1-T2, esteso in M1-S4-T2.
-Contratto: docs/01-architettura-e-repository.md#armodelbackbone-m0-esteso-in-m1
-e il file della fase citato nei ``NotImplementedError``.
+Firma di riferimento: docs/01-architettura-e-repository.md §``ar.model.backbone``.
+Compiti: M0-S1-T2 (caricamento, troncamento, ``encode``, ``full_attention_layers``);
+``encode_prefix`` e ``encode_continuation`` arrivano in M1-S4-T2.
 
-Segnaposto dello scheletro (M0-S1-T1): le firme sono quelle del contratto,
-i corpi si scrivono nello sprint indicato.
+Il troncamento scarta i decoder layer dopo L e la LM head. ``encode`` restituisce
+l'hidden state **in uscita dal layer L, prima della norma finale**: coincide con
+``hidden_states[L]`` del modello intero (criterio di accettazione di M0-S1-T2).
+I layer di attenzione piena sotto L, da V2, sono 3, 7, 11 (0-based) per L = 12.
 """
 
 from __future__ import annotations
 
+import math
+
 from ar.config import BackboneCfg
-from ar.types import PrefixCache
 
 NI = NotImplementedError
 
+__all__ = ["Backbone"]
+
 
 class Backbone:
-    """Qwen3.5-0.8B in bf16, decoder layer troncati a L, nessuna LM head."""
+    """Modello congelato (``torch.no_grad``) troncato ai layer 1..L."""
 
-    def __init__(self, cfg: BackboneCfg) -> None:
-        raise NI("M0-S1-T2: caricamento (V1), troncamento a L, attn_impl")
+    def __init__(
+        self,
+        cfg: BackboneCfg,
+        *,
+        device: str | None = None,
+        attn_impl: str | None = None,
+        revision: str | None = None,
+    ) -> None:
+        import torch
+        from transformers import AutoModelForCausalLM
 
-    def encode(self, input_ids, *, pixel_values=None, image_grid=None):
-        """Hidden state in uscita dal layer L: [T, 1024] bf16."""
-        raise NI("M0-S1-T2: confronto con hidden_states[L] del modello intero")
+        self.cfg = cfg
+        self.L = cfg.layer
+        impl = attn_impl or cfg.attn_impl
+        model = AutoModelForCausalLM.from_pretrained(
+            cfg.model,
+            revision=revision or cfg.revision or None,
+            dtype=getattr(torch, cfg.dtype),
+            attn_implementation=impl,
+            device_map=device,
+        )
+        self.da_modello(model, cfg, attn_impl=impl)
 
-    def encode_prefix(self, input_ids) -> PrefixCache:
+    # ------------------------------------------------------------------ costruzione
+
+    def da_modello(
+        self, model, cfg: BackboneCfg | None = None, *, attn_impl: str = "eager"
+    ) -> None:
+        """Applica il troncamento a un modello gia` caricato (usato anche dai test).
+
+        Non e` un ``@classmethod`` per non importare torch nel modulo a livello di
+        import: i test numerici importano ``ar.model.backbone`` anche senza GPU.
+        """
+        from torch import nn
+
+        cfg = cfg or getattr(self, "cfg", None)
+        if cfg is None:
+            raise ValueError("da_modello: serve una BackboneCfg (costruttore o argomento)")
+        self.cfg = cfg
+        self.L = cfg.layer
+        self.attn_impl = attn_impl
+        self.layers_attr = cfg.layers_attr
+
+        contenitore, nome, layers = self._localizza_layer(model, self.layers_attr)
+        n_totale = len(layers)
+        if self.L < 1 or n_totale < self.L:
+            raise ValueError(f"L={self.L} fuori range: il modello ha {n_totale} layer")
+
+        # 1) scarta i layer dopo L (libera memoria) 2) scarta la LM head
+        setattr(contenitore, nome, nn.ModuleList(list(layers)[: self.L]))
+        del layers
+        for nome in ("lm_head", "score", "classifier"):
+            if hasattr(model, nome):
+                delattr(model, nome)
+
+        self.model = model
+        self.text_model = model.model if hasattr(model, "model") else model
+        self.embed_tokens: nn.Embedding = self.text_model.embed_tokens
+        self.layers: nn.ModuleList = self.text_model.layers
+        self.rotary_emb = self.text_model.rotary_emb
+
+        # 3) cattura l'uscita del layer L, che e` l'ingresso della norma finale
+        self._catturato: dict[str, object] = {}
+        norma = getattr(self.text_model, "norm", None)
+        if norma is not None:
+
+            def _pre_norm(_m, args):
+                self._catturato["h"] = args[0]
+
+            norma.register_forward_pre_hook(_pre_norm)
+        self.norm_finale = norma
+        for p in self.model.parameters():
+            p.requires_grad_(False)
+
+    @staticmethod
+    def _localizza_layer(model, layers_attr: str):
+        """(contenitore, nome, ModuleList) dei decoder layer, da ``backbone.layers_attr``."""
+        padre, _, nome = layers_attr.rpartition(".")
+        obj = model
+        if padre:
+            for pezzo in padre.split("."):
+                obj = getattr(obj, pezzo, None)
+                if obj is None:
+                    raise AttributeError(f"percorso dei layer '{layers_attr}' non trovato")
+        layers = getattr(obj, nome, None)
+        if layers is None:
+            raise AttributeError(f"percorso dei layer '{layers_attr}' non trovato")
+        return obj, nome, layers
+
+    # --------------------------------------------------------------------- contratti
+
+    def encode(
+        self,
+        input_ids,
+        *,
+        pixel_values=None,
+        image_grid=None,
+        attention_mask=None,
+    ):
+        """Hidden state in uscita dal layer L: ``[T, 1024]`` bf16. Nessuna LM head.
+
+        Il valore e` preso prima della norma finale, cosi coincide con
+        ``hidden_states[L]`` del modello intero (M0-S1-T2).
+        """
+        import torch
+
+        if pixel_values is not None or image_grid is not None:
+            raise NI("M5-S14-T2: sequenza multimodale (token visivi)")
+        if input_ids.dim() == 1:
+            input_ids = input_ids.unsqueeze(0)
+
+        with torch.no_grad():
+            self.text_model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                use_cache=False,
+            )
+        h = self._catturato.get("h")
+        if h is None:
+            raise RuntimeError("il forward non ha prodotto l'uscita del layer L")
+        return h
+
+    def full_attention_layers(self) -> list[int]:
+        """Indici 0-based dei layer di attenzione piena fino a L (dal config, V2)."""
+        return [i for i in self.cfg.full_attention_layers if i < self.L]
+
+    def n_question_head_kv(self) -> tuple[int, int]:
+        """(teste Q, teste KV) dei layer di attenzione piena: servono alle QRHead (M1)."""
+        att = self.cfg.attention
+        return att.n_query_heads, att.n_kv_heads
+
+    def encode_prefix(self, input_ids):
         """KV dei layer di attenzione piena + stato DeltaNet, da riusare."""
         raise NI("M1-S4-T2")
 
-    def encode_continuation(self, cache: PrefixCache, input_ids):
+    def encode_continuation(self, cache, input_ids):
         """Hidden state al layer L dei soli token nuovi, condizionati sul prefisso."""
         raise NI("M1-S4-T2")
 
-    def full_attention_layers(self) -> list[int]:
-        """Indici dei layer di attenzione piena fino a L (dal config, V2)."""
-        raise NI("M0-S1-T2: lettura del campo layer_types della config (V2)")
+    # ------------------------------------------------------------------ utilita
+
+    @property
+    def parametri(self) -> int:
+        return sum(p.numel() for p in self.model.parameters())
+
+    def throughput(self, n_tokens: int, *, device: str = "cuda", reps: int = 3) -> dict:
+        """Token/s nel forward fino a L, senza cache. Misura grezza per M0-S1-T2."""
+        import time
+
+        import torch
+
+        ids = torch.randint(0, 1000, (1, n_tokens), device=device)
+        for _ in range(max(1, reps - 1)):
+            self.encode(ids)
+        if torch.cuda.is_available() and str(device).startswith("cuda"):
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            self.encode(ids)
+        if torch.cuda.is_available() and str(device).startswith("cuda"):
+            torch.cuda.synchronize()
+        dt = (time.perf_counter() - t0) / reps
+        out = {
+            "L": self.L,
+            "token": n_tokens,
+            "secondi": round(dt, 3),
+            "token_s": int(n_tokens / dt),
+        }
+        if torch.cuda.is_available() and str(device).startswith("cuda"):
+            out["picco_MiB"] = round(torch.cuda.max_memory_allocated() / 2**20)
+        return out
+
+    def __repr__(self) -> str:
+        head_dim = self.cfg.attention.head_dim
+        return (
+            f"Backbone({self.cfg.model}, L={self.L}, {self.parametri:,} parametri, "
+            f"head_dim={head_dim}, attn={self.attn_impl}, sqrt scaling="
+            f"{1 / math.sqrt(head_dim):.5f})"
+        )
