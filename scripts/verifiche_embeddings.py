@@ -90,9 +90,15 @@ def v10(dispositivo: str, dtype: str) -> dict:
         "task_usato": "retrieval.passage",
     }
     tok = AutoTokenizer.from_pretrained(JINA, trust_remote_code=True)
-    model = AutoModel.from_pretrained(
-        JINA, trust_remote_code=True, torch_dtype=getattr(torch, dtype)
-    ).to(dispositivo)
+    carico = None
+    for extra in _varianti_dtype(torch):
+        try:
+            carico = AutoModel.from_pretrained(JINA, trust_remote_code=True, **extra)
+            record["dtype_caricamento"] = list(extra)
+            break
+        except (TypeError, ValueError) as e:
+            record[f"caricamento_{list(extra)[0] if extra else 'default'}"] = str(e)[:80]
+    model = carico.to(dispositivo)
     model.eval()
     record["contesto_massimo"] = int(
         getattr(model.config, "max_position_embeddings", 0)
@@ -154,13 +160,21 @@ def v10(dispositivo: str, dtype: str) -> dict:
     return record
 
 
+def _varianti_dtype(torch) -> list[dict]:
+    """transformers 5 usa `dtype`; i repo remoti vecchi chiedono `torch_dtype` (V10)."""
+    fp16 = getattr(torch, "float16", torch.float32)
+    return [{"dtype": fp16}, {"torch_dtype": fp16}, {}]
+
+
 def _maxsim(q_mat, p_mat) -> float:
     """ColBERT MaxSim: somma, per ogni token della query, del max prodotto scalare."""
-    import numpy as np
     import torch
 
-    q = torch.as_tensor(np.asarray(q_mat, dtype="float32"))
-    p = torch.as_tensor(np.asarray(p_mat, dtype="float32"))
+    def cpu(x):
+        return x.cpu() if hasattr(x, "cpu") else x
+
+    q = torch.as_tensor(cpu(q_mat), dtype=torch.float32)
+    p = torch.as_tensor(cpu(p_mat), dtype=torch.float32)
     if q.dim() == 3:
         q = q[0]
     if p.dim() == 3:
@@ -182,14 +196,26 @@ def v11(dispositivo: str) -> dict:
         "licenze": {GTE: licenze().get(GTE, {})},
     }
     t0 = time.perf_counter()
-    modello = pylate_models.SentenceModel(
-        model_name=GTE, device=dispositivo, model_kwargs={"torch_dtype": torch.float16}
-    )
+    modello = None
+    for extra in _varianti_dtype(torch):
+        try:
+            modello = pylate_models.ColBERT(
+                GTE, device=dispositivo, model_kwargs={**extra} if extra else None
+            )
+            record["dtype_caricamento"] = list(extra)
+            break
+        except (TypeError, ValueError) as e:
+            record[f"caricamento_{list(extra)[0] if extra else 'default'}"] = str(e)[:80]
+    testi = [c["text"] for c in chunk]
     rappresentazioni = modello.encode(
-        documents=[c["text"] for c in chunk], normalize_embeddings=False, batch_size=16
+        testi, is_query=False, batch_size=16, convert_to_numpy=False, output_value="token_embeddings"
     )
     domande = modello.encode(
-        queries=[q["query"] for q in query], normalize_embeddings=False, batch_size=16
+        [q["query"] for q in query],
+        is_query=True,
+        batch_size=16,
+        convert_to_numpy=False,
+        output_value="token_embeddings",
     )
     secondi = round(time.perf_counter() - t0, 1)
 
@@ -198,13 +224,11 @@ def v11(dispositivo: str) -> dict:
     record["top3_query0"] = [
         [chunk[i]["doc_id"], chunk[i]["block_id"]] for i in np.argsort(punteggi)[::-1][:3]
     ]
-    try:
-        nativo = [float(x) for x in modello.score(domande[0], rappresentazioni)]
-        if len(nativo) == len(rappresentazioni):
-            punteggi = nativo
-            punteggio_via = "modello.score (pylate)"
-    except Exception as e:
-        record["score_nativo"] = f"{type(e).__name__}: {str(e)[:80]}"
+    record["chunk_indicizzati"] = len(rappresentazioni)
+    record["api_pylate"] = (
+        "pylate 1.6 espone pylate.models.ColBERT/Dense e .encode(is_query=...); "
+        ".score non c'e`: MaxSim calcolato a mano"
+    )
 
     colpi = []
     for i, q in enumerate(query[:5]):
@@ -264,7 +288,13 @@ def v12(dispositivo: str, dtype: str) -> dict:
 
     tok_emb = AutoTokenizer.from_pretrained(QWEN_EMB)
     tok_emb.padding_side = "left"
-    emb = AutoModel.from_pretrained(QWEN_EMB, torch_dtype=getattr(torch, dtype)).to(dispositivo)
+    for extra in _varianti_dtype(torch):
+        try:
+            emb = AutoModel.from_pretrained(QWEN_EMB, **extra).to(dispositivo)
+            record["dtype_embedding"] = list(extra)
+            break
+        except (TypeError, ValueError) as e:
+            record[f"caricamento_emb_{list(extra)[0] if extra else 'default'}"] = str(e)[:80]
     emb.eval()
 
     def ultima_parete(occulto, maschera):
@@ -299,9 +329,13 @@ def v12(dispositivo: str, dtype: str) -> dict:
     top_k = [chunk[i] for i in classifica[:10]]
 
     tok_r = AutoTokenizer.from_pretrained(QWEN_RERANK)
-    rr = AutoModelForCausalLM.from_pretrained(
-        QWEN_RERANK, torch_dtype=getattr(torch, dtype)
-    ).to(dispositivo)
+    for extra in _varianti_dtype(torch):
+        try:
+            rr = AutoModelForCausalLM.from_pretrained(QWEN_RERANK, **extra).to(dispositivo)
+            record["dtype_reranker"] = list(extra)
+            break
+        except (TypeError, ValueError) as e:
+            record[f"caricamento_rerank_{list(extra)[0] if extra else 'default'}"] = str(e)[:80]
     rr.eval()
     id_yes = tok_r.convert_tokens_to_ids("yes")
     id_no = tok_r.convert_tokens_to_ids("no")
