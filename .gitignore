@@ -1,9 +1,9 @@
 # Dati e artefatti: MAI versionati (docs/01-architettura-e-repository.md)
-data/
-index/
-runs/
-hidden/
-ckpt/
+/data/
+/index/
+/runs/
+/hidden/
+/ckpt/
 
 # Ambiente
 .venv/
@@ -23,3 +23,6 @@ resources/**/*.pt
 
 .DS_Store
 *.log
+
+# Ambienti alternativi per singole verifiche (V10: transformers 4.x)
+envs/

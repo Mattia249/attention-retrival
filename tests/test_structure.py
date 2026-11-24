@@ -110,5 +110,8 @@ def test_documentazione_di_riferimento_persiste(percorso):
 def test_le_directory_dei_run_non_sono_versionate():
     """data/, index/ e runs/ sono in .gitignore (docs/01 §Struttura)."""
     gitignore = (ROOT / ".gitignore").read_text("utf-8").split()
+    # ancorate alla radice: ``data/`` senza barra iniziale nasconderebbe anche ``src/ar/data/``
+    # (e ``index/`` anche ``src/ar/index/``), e quei pacchetti non finirebbero mai nel repository
     for voce in ("data/", "index/", "runs/"):
-        assert voce in gitignore, voce
+        assert "/" + voce in gitignore, voce
+        assert voce not in gitignore, f"{voce} va ancorata: /{voce}"
