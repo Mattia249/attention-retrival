@@ -381,6 +381,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--nq", type=int, default=16)
     p.add_argument("--runs-dir", default=str(ROOT / "runs"))
     a = p.parse_args(argv)
+    from ar.gpu_guard import rifiuta_se_strata
+
+    rifiuta_se_strata("verify_v1_v3.py")  # Strata occupa tutta la GPU: niente job in parallelo
 
     import torch
     import transformers

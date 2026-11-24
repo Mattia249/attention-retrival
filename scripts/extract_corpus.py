@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
@@ -58,6 +60,89 @@ def scrivi_parquet(righe: list[dict], colonne: tuple[str, ...], out: Path) -> No
     pq.write_table(tab, out)
 
 
+_TOK = None
+
+
+def _tokenizer():
+    """Un tokenizer per processo (non si può passare tra processi)."""
+    global _TOK
+    if _TOK is None:
+        from transformers import AutoTokenizer
+
+        cfg = ar.config.load(ROOT / "configs", verbose=False)
+        _TOK = AutoTokenizer.from_pretrained(cfg.backbone.model)
+    return _TOK
+
+
+def elabora(lavoro: tuple[dict, str, bool]) -> tuple[dict, str]:
+    """Estrae un documento e scrive i suoi file; restituisce (riga del report, riga di log)."""
+    rec, out, no_tokens = lavoro
+    doc_id = rec["doc_id"]
+    pdf = ROOT / rec["path"]
+    if not pdf.is_file():
+        return {"doc_id": doc_id, "titolo": rec.get("title") or rec.get("titolo"), "esito": "PDF mancante"}, (
+            f"{doc_id} PDF mancante"
+        )
+    lang = rec.get("lang") or rec.get("lingua_rilevata") or rec.get("lingua") or "it"
+    titolo = rec.get("title") or rec.get("titolo")
+    doc = extract_pdf(pdf, lang=lang, title=titolo)
+    controllo = validate_extraction(doc)
+    n_token = len(_tokenizer()(doc.text).input_ids) if not no_tokens else None
+
+    cartella = Path(out) / doc.doc_id
+    scrivi_parquet(blocks_as_dicts(doc), BLOCK_COLUMNS, cartella / "blocks.parquet")
+    scrivi_parquet(words_as_dicts(doc), WORD_COLUMNS, cartella / "words.parquet")
+    cartella.mkdir(parents=True, exist_ok=True)
+    (cartella / "text.txt").write_text(doc.text, encoding="utf-8")
+
+    riga = {
+        "doc_id": doc.doc_id,
+        "titolo": doc.title,
+        "lang": doc.lang,
+        "pagine": doc.n_pages,
+        "blocchi": controllo["blocchi"],
+        "blocchi_testo": controllo["blocchi_di_testo"],
+        "righe_tabella": controllo["per_tipo"].get("table_row", 0),
+        "figure": controllo["per_tipo"].get("figure", 0),
+        "titoli": controllo["per_tipo"].get("heading", 0),
+        "parole": controllo["parole"],
+        "caratteri": controllo["caratteri"],
+        "token": n_token,
+        "copertura": controllo["copertura_text"],
+        "valido": controllo["valido"],
+        "problemi": len(controllo["problemi"]),
+        "esito": "ok" if controllo["valido"] else "DA RIVEDERE",
+    }
+    testo = (
+        f"{doc.doc_id} {doc.title[:32]:<32} p{doc.n_pages:>4} b{controllo['blocchi']:>5} "
+        f"w{controllo['parole']:>6} tok{n_token if n_token is not None else '-'} "
+        f"{'ok' if controllo['valido'] else 'PROBLEMI'}"
+    )
+    return riga, testo
+
+
+def in_sottoprocesso(rec: dict, manifest: str, out: str, no_tokens: bool) -> tuple[dict, str]:
+    """Estrae un documento in un processo a parte e ne legge la riga (``@@`` + JSON)."""
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--manifest", manifest,
+           "--um-documento", rec["doc_id"], "--out", out]
+    if no_tokens:
+        cmd.append("--no-tokens")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=3600, check=False)
+        for linea in reversed(r.stdout.splitlines()):
+            if linea.startswith("@@"):
+                d = json.loads(linea[2:])
+                return d["riga"], d["testo"]
+        causa = f"uscita {r.returncode}"
+    except subprocess.TimeoutExpired:
+        causa = "oltre 60 minuti"
+    return (
+        {"doc_id": rec["doc_id"], "titolo": rec.get("titolo"), "esito": f"CRASH ({causa})"},
+        f"{rec['doc_id']} CRASH ({causa})",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -68,6 +153,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int, default=0, help="primi N documenti (0 = tutti)")
     p.add_argument("--langs", default="", help="filtra per lingua, es. it o it,en")
     p.add_argument("--no-tokens", action="store_true", help="non contare i token col tokenizer")
+    p.add_argument("--um-documento", default="", help="(interno) estrae solo questo doc_id e stampa @@JSON")
+    p.add_argument("--workers", type=int, default=1, help="processi in parallelo (solo CPU)")
+    p.add_argument("--split-csv", default="", help="data/splits/documents.csv: filtra con --split/--ruoli")
+    p.add_argument("--split", default="", help="es. dev o dev,test (richiede --split-csv)")
+    p.add_argument("--ruoli", default="principale", help="ruoli ammessi con --split-csv")
+    p.add_argument("--saltare-esistenti", action="store_true", help="salta i doc_id già in --out/<id>/text.txt")
     a = p.parse_args(argv)
 
     manifest = Path(a.manifest)
@@ -78,59 +169,50 @@ def main(argv: list[str] | None = None) -> int:
     lingue = {x.strip() for x in a.langs.split(",") if x.strip()}
     if lingue:
         records = [r for r in records if r.get("lang") in lingue]
+    if a.um_documento:
+        rec = next(r for r in records if r["doc_id"] == a.um_documento)
+        riga, testo = elabora((rec, a.out, a.no_tokens))
+        print("@@" + json.dumps({"riga": riga, "testo": testo}, ensure_ascii=False))
+        return 0
+    if a.split_csv:
+        import csv
+
+        with open(a.split_csv, encoding="utf-8", newline="") as f_csv:
+            con_split = {r["doc_id"]: r for r in csv.DictReader(f_csv)}
+        ammessi = {x.strip() for x in a.split.split(",") if x.strip()}
+        ruoli = {x.strip() for x in a.ruoli.split(",") if x.strip()}
+        records = [
+            r for r in records
+            if r["doc_id"] in con_split
+            and (not ammessi or con_split[r["doc_id"]]["split"] in ammessi)
+            and con_split[r["doc_id"]]["ruolo"] in ruoli
+        ]
+    if a.saltare_esistenti:
+        records = [r for r in records if not (Path(a.out) / r["doc_id"] / "text.txt").is_file()]
+    # i più lunghi per primi: con più processi evita la coda lunga in fondo
+    if a.workers > 1:
+        records.sort(key=lambda r: -(r.get("pagine") or 0))
     if a.limit:
         records = records[: a.limit]
-
-    tok = None
-    if not a.no_tokens:
-        from transformers import AutoTokenizer
-
-        cfg = ar.config.load(ROOT / "configs", verbose=False)
-        tok = AutoTokenizer.from_pretrained(cfg.backbone.model)
 
     run_dir = new_run.create_run("estrazione", config_dir=ROOT / "configs", runs_dir=a.runs_dir)
     righe: list[dict] = []
     t0 = time.perf_counter()
-    for rec in records:
-        pdf = ROOT / rec["path"]
-        if not pdf.is_file():
-            righe.append({"doc_id": rec["doc_id"], "titolo": rec.get("title"), "esito": "PDF mancante"})
-            continue
-        doc = extract_pdf(pdf, lang=rec.get("lang", "it"), title=rec.get("title"))
-        controllo = validate_extraction(doc)
-        n_token = len(tok(doc.text).input_ids) if tok is not None else None
-
-        cartella = Path(a.out) / doc.doc_id
-        scrivi_parquet(blocks_as_dicts(doc), BLOCK_COLUMNS, cartella / "blocks.parquet")
-        scrivi_parquet(words_as_dicts(doc), WORD_COLUMNS, cartella / "words.parquet")
-        cartella.mkdir(parents=True, exist_ok=True)
-        (cartella / "text.txt").write_text(doc.text, encoding="utf-8")
-
-        righe.append(
-            {
-                "doc_id": doc.doc_id,
-                "titolo": doc.title,
-                "lang": doc.lang,
-                "pagine": doc.n_pages,
-                "blocchi": controllo["blocchi"],
-                "blocchi_testo": controllo["blocchi_di_testo"],
-                "righe_tabella": controllo["per_tipo"].get("table_row", 0),
-                "figure": controllo["per_tipo"].get("figure", 0),
-                "titoli": controllo["per_tipo"].get("heading", 0),
-                "parole": controllo["parole"],
-                "caratteri": controllo["caratteri"],
-                "token": n_token,
-                "copertura": controllo["copertura_text"],
-                "valido": controllo["valido"],
-                "problemi": len(controllo["problemi"]),
-                "esito": "ok" if controllo["valido"] else "DA RIVEDERE",
-            }
-        )
-        print(
-            f"{doc.doc_id} {doc.title[:32]:<32} p{doc.n_pages:>4} b{controllo['blocchi']:>5} "
-            f"w{controllo['parole']:>6} tok{n_token if n_token is not None else '-'} "
-            f"{'ok' if controllo['valido'] else 'PROBLEMI'}"
-        )
+    lavori = [(rec, a.out, a.no_tokens) for rec in records]
+    if a.workers > 1:
+        # un sottoprocesso per documento: un crash di MuPDF o di memoria perde un solo documento
+        with ThreadPoolExecutor(max_workers=a.workers) as ex:
+            risultati = ex.map(
+                lambda lv: in_sottoprocesso(lv[0], a.manifest, lv[1], lv[2]), lavori
+            )
+            for riga, riga_testo in risultati:
+                righe.append(riga)
+                print(riga_testo, flush=True)
+    else:
+        for lavoro in lavori:
+            riga, riga_testo = elabora(lavoro)
+            righe.append(riga)
+            print(riga_testo, flush=True)
 
     tot = {
         "documenti": len(righe),

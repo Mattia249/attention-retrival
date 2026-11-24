@@ -92,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--reps", type=int, default=2)
     p.add_argument("--runs-dir", default=str(ROOT / "runs"))
     a = p.parse_args(argv)
+    from ar.gpu_guard import rifiuta_se_strata
+
+    rifiuta_se_strata("throughput_encode.py")  # Strata occupa tutta la GPU: niente job in parallelo
 
     import torch
 
@@ -172,8 +175,10 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         print(f"L={L} {impl} {n} token: NON FATTIBILE (~{richiesta} GiB)")
                         continue
-                    serve = max(a.min_free_gib, min(richiesta, FRAZIONE_MEMORIA * totale_gib))
-                    if libera_gib < serve:
+                    # Il gate dice solo "la GPU e` occupata da altro" (--min-free-gib). Se la
+                    # stima supera la VRAM libera si tenta comunque: il tetto del 90% la
+                    # trasforma in un OOM registrato, non in un rinvio che nasconde il dato.
+                    if libera_gib < a.min_free_gib:
                         rinviate += 1
                         righe.append(
                             {

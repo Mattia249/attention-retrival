@@ -80,7 +80,7 @@ def v5(gpu: bool) -> dict:
         "titolo": "FlashAttention 2 su sm_86",
         "flash_attn": {"versione": fa_v, "installato": fa is not None},
         "stato": "APERTA (fallback registrato)" if fa is None else "CHIUSA",
-        "cosa_si_usa_al_posto": "sdpa (backend flash dentro torch), poi eager",
+        "cosa_si_usa_al_posto": "sdpa (backend efficient di torch), poi eager",
     }
     if not gpu:
         out["nota"] = "--no-gpu: misura di throughput rinviata"
@@ -99,6 +99,8 @@ def v5(gpu: bool) -> dict:
 
     import ar
 
+    torch.manual_seed(0)
+    x = torch.randint(0, 50000, (1, 512), device="cuda")  # STESSO input per sdpa ed eager
     for impl in ("sdpa", "eager"):
         bb = Backbone(replace(cfg, attn_impl=impl), device="cuda")
         misura = {str(n): bb.throughput(n, device="cuda", reps=2) for n in (2048, 8192)}
@@ -106,18 +108,66 @@ def v5(gpu: bool) -> dict:
             "token_s": {k: v["token_s"] for k, v in misura.items()},
             "picco_MiB": max(v.get("picco_MiB", 0) for v in misura.values()),
         }
-        x = torch.randint(0, 1000, (1, 512), device="cuda")
         uscite[impl] = bb.encode(x).float()
         bb.model.to("meta")
         del bb
         torch.cuda.empty_cache()
     delta = float((uscite["sdpa"] - uscite["eager"]).abs().max())
     out["nascite"] = nascite
-    out["sdpa_uguale_ad_eager"] = delta < 2e-2
+    # provvisorio: in bf16 il rumore tra due implementazioni e` ~2-3e-2 su |h| <= 1,4
+    out["soglia_sdpa_eager"] = 5e-2
+    out["sdpa_uguale_ad_eager"] = delta < out["soglia_sdpa_eager"]
     out["delta_massimo_sdpa_eager"] = round(delta, 5)
+
+    # backend di sdpa realmente disponibili con head_dim 256 su questa build
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    q = torch.randn(1, 8, 1024, 256, device="cuda", dtype=torch.bfloat16)
+    backend: dict[str, bool] = {}
+    for nome in ("FLASH_ATTENTION", "EFFICIENT_ATTENTION", "CUDNN_ATTENTION", "MATH"):
+        try:
+            with sdpa_kernel([getattr(SDPBackend, nome)]):
+                torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal=True)
+            backend[nome] = True
+        except Exception:
+            backend[nome] = False
+    out["backend_sdpa"] = backend
+
+    # lunghezza massima: dal record piu` recente di bench/throughput_encode.py
+    massimo, riga262 = None, None
+    for cartella in sorted((ROOT / "runs").glob("*-throughput-encode"), reverse=True):
+        f = cartella / "throughput.json"
+        if not f.is_file():
+            continue
+        righe = [
+            r
+            for r in json.loads(f.read_text("utf-8")).get("righe", [])
+            if r.get("L") == 16 and r.get("attn") == "sdpa"
+        ]
+        ok = [r for r in righe if r.get("esito") == "ok"]
+        if ok:
+            top = max(ok, key=lambda r: r["token"])
+            massimo = {k: top.get(k) for k in ("token", "token_s", "picco_MiB")}
+        riga262 = next((r for r in righe if r.get("token") == 262144), None)
+        break
+    out["max_forward_unico_L16_sdpa"] = massimo
+    out["riga_262144"] = (riga262 or {}).get("esito")
+    fallito_262 = bool(riga262) and str(riga262.get("esito", "")).startswith("OutOfMemory")
+    if fallito_262:
+        out["stato"] = "FALLITA a 262.144 token (azione registrata)"
+        out["cosa_si_usa_al_posto"] = (
+            "sdpa (backend efficient) fino a ~131K token in un forward unico; i 262K si "
+            "fanno a blocchi con cache (M1-S4-T2) oppure con fla + flash-attn su Linux/WSL2"
+        )
     out["esito"] = (
-        "flash-attn non si installa (CUDA 13.0 di sistema vs binari torch cu128); "
-        "sdpa gira su sm_86 e da` lo stesso hidden state di eager entro la tolleranza"
+        "flash-attn non si installa (CUDA 13.0 di sistema vs binari torch cu128); il backend "
+        f"FLASH di sdpa non e` disponibile con head_dim 256 su sm_86 (backend: {backend}); "
+        "si usa EFFICIENT (richiede KV espanse: `sdpa_senza_gqa_nativo`, altrimenti torch "
+        "ripiega su MATH, O(n^2)). sdpa vs eager sullo stesso input: delta massimo "
+        f"{out['delta_massimo_sdpa_eager']} (soglia provvisoria {out['soglia_sdpa_eager']}): "
+        f"{'entro la tolleranza' if out['sdpa_uguale_ad_eager'] else 'FUORI TOLLERANZA'}. "
+        f"Forward unico a L = 16: massimo misurato "
+        f"{massimo}; 262.144 token: {out['riga_262144']}"
     )
     return out
 
@@ -276,6 +326,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-gpu", action="store_true")
     p.add_argument("--runs-dir", default=str(ROOT / "runs"))
     a = p.parse_args(argv)
+    from ar.gpu_guard import rifiuta_se_strata
+
+    rifiuta_se_strata("verifiche_kernel.py")  # Strata occupa tutta la GPU: niente job in parallelo
 
     gpu = not a.no_gpu
     risultati = [v4(), v5(gpu), v6(gpu), v7(gpu), v8(gpu)]

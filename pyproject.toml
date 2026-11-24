@@ -55,3 +55,6 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 # gli script che scrivono il REPORT.md generano righe di markdown e di tabella lunghe
 [tool.ruff.lint.per-file-ignores]
 "scripts/*" = ["E501"]
+# prompt e frasi di prova in italiano: righe lunghe volute
+"src/ar/data/synth.py" = ["E501"]
+"tests/test_synth.py" = ["E501"]

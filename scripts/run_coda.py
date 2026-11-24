@@ -174,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--runs-dir", default=str(ROOT / "runs"))
     p.add_argument("--timeout", type=int, default=7200, help="timeout per job, secondi")
     a = p.parse_args(argv)
+    from ar.gpu_guard import rifiuta_se_strata
+
+    rifiuta_se_strata("run_coda.py")  # Strata occupa tutta la GPU: niente job in parallelo
 
     definizioni = job("")
     scelti = [x.strip() for x in a.solo.split(",") if x.strip()] or list(definizioni)

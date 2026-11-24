@@ -44,6 +44,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--device", default="cpu", help="device di caricamento del modello intero")
     p.add_argument("--verifica", action="store_true", help="ricarica ogni copia e confronta encode")
     a = p.parse_args(argv)
+    from ar.gpu_guard import rifiuta_se_strata
+
+    rifiuta_se_strata("salva_troncati.py")  # Strata occupa tutta la GPU: niente job in parallelo
 
     cfg = ar.config.load(ROOT / "configs", verbose=False).backbone
     layers = [int(x) for x in a.layers.split(",")] if a.layers else [cfg.layer]

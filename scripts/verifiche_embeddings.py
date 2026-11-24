@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 FIXTURE = ROOT / "data" / "fixtures"
+TASK_V10 = "retrieval.passage"
 MARCATORE = {"V10": "<!-- verifiche-v10 -->", "V11": "<!-- verifiche-v11 -->", "V12": "<!-- verifiche-v12 -->"}
 JINA = "jinaai/jina-embeddings-v3"
 GTE = "lightonai/GTE-ModernColBERT-v1"
@@ -94,7 +95,7 @@ def v10(dispositivo: str, dtype: str) -> dict:
     for extra in _varianti_dtype(torch):
         try:
             carico = AutoModel.from_pretrained(JINA, trust_remote_code=True, **extra)
-            record["dtype_caricamento"] = list(extra)
+            record["dtype_caricamento"] = {k: str(v) for k, v in extra.items()}
             break
         except (TypeError, ValueError) as e:
             record[f"caricamento_{list(extra)[0] if extra else 'default'}"] = str(e)[:80]
@@ -106,53 +107,107 @@ def v10(dispositivo: str, dtype: str) -> dict:
         or 0
     )
     record["contesto_richiesto"] = 8192
-    configelli = getattr(model, "peft_config", None)
-    record["adapter"] = sorted(configelli.keys()) if isinstance(configelli, dict) else str(configelli)
+    adattamenti = list(getattr(model, "_lora_adaptations", []) or [])
+    record["adapter"] = adattamenti
+    record["adapter_usato"] = TASK_V10 if TASK_V10 in adattamenti else None
+    prefisso = (getattr(model, "_task_instructions", {}) or {}).get(TASK_V10, "")
+    record["prefisso_istruzione"] = prefisso
 
-    try:
-        vettori = model.encode(  # API del repository jina: encode(..., chunking=True)
-            texts=[doc6k["testo"]],
-            task="retrieval.passage",
-            chunking=True,
-            batch_size=8,
-        )
-        record["codifica_usata"] = "model.encode(chunking=True)"
-    except Exception as e:
-        # late chunking manuale: hidden state del documento, mean-pool per blocco
-        record["encode_nativo"] = f"{type(e).__name__}: {str(e)[:120]}"
-        dati = tok(doc6k["testo"], return_tensors="pt", add_special_tokens=False).to(dispositivo)
-        with torch.no_grad():
-            occulto = model(**dati, output_hidden_states=True)
-        stato = occulto.hidden_states[-1][0]
-        vettori = []
-        for b in doc6k["blocchi"]:
-            i, j = int(b["token_start"]), min(int(b["token_end"]), stato.shape[0])
-            frammento = stato[i:j] if j > i else stato[:1]
-            vettori.append(frammento.float().mean(dim=0).cpu().numpy())
-        record["codifica_usata"] = "late chunking manuale (mean-pool per blocco, ultimo hidden state)"
+    def codifica(frasi, task, modello=model):
+        return modello.encode(frasi, task=task, convert_to_numpy=True, batch_size=1)
 
+    # prova che l'adapter e` davvero applicato: stessa frase con e senza task -> vettori diversi
+    prova = "Pluto is a dwarf planet in the Kuiper belt."
+    con, senza = codifica([prova], TASK_V10)[0], codifica([prova], None)[0]
+    record["adapter_cos_con_vs_senza"] = round(float(np.dot(con, senza)), 4)
+    record["adapter_applicato"] = record["adapter_cos_con_vs_senza"] < 0.999
+
+    # late chunking: token embedding del documento intero (con adapter e prefisso di task,
+    # PRIMA del pooling), poi media dei token di ciascun blocco; i blocchi si trovano per
+    # caratteri (i token_start/end della fixture sono token Qwen, non XLM-R)
+    testo = doc6k["testo"]
+    enc = tok(prefisso + testo, return_offsets_mapping=True, add_special_tokens=True)
+    offset = np.asarray(enc["offset_mapping"])
+    record["token_jina"] = int(len(offset))
+    record["entro_contesto_8192"] = bool(len(offset) <= 8192)
+    # `encode(output_value="token_embeddings")` non e` implementato nel remote code di jina
+    # (NotImplementedError): si rifa` a mano il forward di `encode`, con adapter_mask
+    ingresso = tok(
+        prefisso + testo, return_tensors="pt", truncation=True, max_length=8192
+    ).to(dispositivo)
+    mask = torch.full(
+        (1,), model._adaptation_map[TASK_V10], dtype=torch.int32, device=dispositivo
+    )
+    with torch.inference_mode():
+        token_emb = model(**ingresso, adapter_mask=mask)[0][0].float().cpu().numpy()
+    record["token_embedding_forma"] = list(token_emb.shape)
+    record["token_embedding_allineati"] = bool(token_emb.shape[0] == len(offset))
+    vettori, non_trovati, pos = [], 0, 0
+    for b in doc6k["blocchi"]:
+        inizio = testo.find(b["text"], pos)
+        if inizio < 0:
+            inizio = testo.find(b["text"])
+        if inizio < 0:
+            non_trovati += 1
+            vettori.append(np.zeros(token_emb.shape[1], dtype="float32"))
+            continue
+        pos = inizio + len(b["text"])
+        a, z = inizio + len(prefisso), inizio + len(prefisso) + len(b["text"])
+        # token con almeno un carattere nel blocco (i token speciali hanno offset 0,0)
+        dentro = (offset[:, 1] > a) & (offset[:, 0] < z) & (offset[:, 1] > offset[:, 0])
+        vettori.append(token_emb[: len(offset)][dentro].mean(axis=0) if dentro.any() else
+                       np.zeros(token_emb.shape[1], dtype="float32"))
+    record["blocchi_non_trovati"] = non_trovati
+    record["codifica_usata"] = (
+        "late chunking: forward del documento intero con adapter retrieval.passage "
+        "(adapter_mask) e prefisso di task, PRIMA del pooling, + media dei token per "
+        "blocco (span per caratteri)"
+    )
     vettori = [np.asarray(v, dtype="float32") for v in vettori]
     n_blocchi = len(doc6k["blocchi"])
     record["n_vettori"] = len(vettori)
     record["blocchi"] = n_blocchi
-    record["vettori_per_blocco"] = len(vettori) == n_blocchi
+    record["vettori_per_blocco"] = len(vettori) == n_blocchi and non_trovati == 0
     record["dimensione"] = list(vettori[0].shape) if vettori else None
-    if len(vettori) >= 2:
-        mat = np.stack(vettori)
-        mat = mat / np.linalg.norm(mat, axis=1, keepdims=True)
-        simile = mat @ mat.T
-        n = simile.shape[0]
-        record["similarita_media_blocchi"] = round(
-            float((simile.sum() - np.trace(simile)) / max(1, n * n - n)), 4
-        )
+    mat = np.stack(vettori)
+    mat = mat / np.maximum(np.linalg.norm(mat, axis=1, keepdims=True), 1e-9)
+    simile = mat @ mat.T
+    n = simile.shape[0]
+    record["similarita_media_blocchi"] = round(
+        float((simile.sum() - np.trace(simile)) / max(1, n * n - n)), 4
+    )
+
+    # controllo di recupero: la query (adapter retrieval.query) deve trovare il blocco atteso
+    ids_blocchi = [b["block_id"] for b in doc6k["blocchi"]]
+    rangi = []
+    for q in query:
+        if q.get("doc_id") != doc6k["doc_id"] or q.get("block_id") not in ids_blocchi:
+            continue
+        v = codifica([q["query"]], "retrieval.query")[0]
+        v = v / max(float(np.linalg.norm(v)), 1e-9)
+        ordine = np.argsort(-(mat @ v))
+        rangi.append(int(list(ids_blocchi[i] for i in ordine).index(q["block_id"])))
+    record["query_valutate"] = len(rangi)
+    record["rango_blocco_atteso"] = rangi
+    record["atteso_in_top3"] = sum(r < 3 for r in rangi)
     record["token_query"] = len(tok(query[0]["query"]).input_ids)
     record["contesto_ok"] = record["contesto_massimo"] >= 8192
-    record["stato"] = "CHIUSA" if record["vettori_per_blocco"] and record["contesto_ok"] else "APERTA"
+    record["stato"] = (
+        "CHIUSA"
+        if record["vettori_per_blocco"]
+        and record["contesto_ok"]
+        and record["adapter_applicato"]
+        and record["token_embedding_allineati"]
+        and record["entro_contesto_8192"]
+        else "APERTA"
+    )
     record["esito"] = (
         f"late chunking su {doc6k['token']:,} token: {len(vettori)} vettori per {n_blocchi} "
         f"blocchi ({record['codifica_usata']}); contesto {record['contesto_massimo']} token "
         f"(richiesti 8.192: {record['contesto_ok']}); licenza "
-        f"{record['licenza'].get('licenza')}; adapter: {record['adapter']}"
+        f"{record['licenza'].get('licenza')}; adapter {record['adapter_usato']} applicato: "
+        f"{record['adapter_applicato']} (cos con/senza {record['adapter_cos_con_vs_senza']}); "
+        f"query con blocco atteso in top-3: {record['atteso_in_top3']}/{record['query_valutate']}"
     )
     del model
     if torch.cuda.is_available():
@@ -202,7 +257,7 @@ def v11(dispositivo: str) -> dict:
             modello = pylate_models.ColBERT(
                 GTE, device=dispositivo, model_kwargs={**extra} if extra else None
             )
-            record["dtype_caricamento"] = list(extra)
+            record["dtype_caricamento"] = {k: str(v) for k, v in extra.items()}
             break
         except (TypeError, ValueError) as e:
             record[f"caricamento_{list(extra)[0] if extra else 'default'}"] = str(e)[:80]
@@ -291,7 +346,7 @@ def v12(dispositivo: str, dtype: str) -> dict:
     for extra in _varianti_dtype(torch):
         try:
             emb = AutoModel.from_pretrained(QWEN_EMB, **extra).to(dispositivo)
-            record["dtype_embedding"] = list(extra)
+            record["dtype_embedding"] = {k: str(v) for k, v in extra.items()}
             break
         except (TypeError, ValueError) as e:
             record[f"caricamento_emb_{list(extra)[0] if extra else 'default'}"] = str(e)[:80]
@@ -332,7 +387,7 @@ def v12(dispositivo: str, dtype: str) -> dict:
     for extra in _varianti_dtype(torch):
         try:
             rr = AutoModelForCausalLM.from_pretrained(QWEN_RERANK, **extra).to(dispositivo)
-            record["dtype_reranker"] = list(extra)
+            record["dtype_reranker"] = {k: str(v) for k, v in extra.items()}
             break
         except (TypeError, ValueError) as e:
             record[f"caricamento_rerank_{list(extra)[0] if extra else 'default'}"] = str(e)[:80]
@@ -407,6 +462,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--runs-dir", default=str(ROOT / "runs"))
     a = p.parse_args(argv)
+    from ar.gpu_guard import rifiuta_se_strata
+
+    rifiuta_se_strata("verifiche_embeddings.py")  # Strata occupa tutta la GPU: niente job in parallelo
 
     for nome in ("chunk100.jsonl", "doc6k.json", "query.jsonl"):
         if not (FIXTURE / nome).is_file():
