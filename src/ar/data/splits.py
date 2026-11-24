@@ -118,8 +118,12 @@ def assegna_split(
     escludi: frozenset[str] = frozenset(),
     max_gruppo_eval: int = MAX_GRUPPO_EVAL,
     fissati: dict[str, str] | None = None,
+    gruppi_fissi: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Assegna ``train/dev/test`` ai gruppi dei documenti principali, bilanciando per tipo e lingua.
+
+    ``gruppi_fissi`` (gruppo → split) congela le assegnazioni già fatte quando si aggiungono
+    documenti (vedi ``gruppi_congelati``): vincono su ``fissati`` e il resto si riequilibra attorno.
 
     ``fissati`` assegna a mano emittenti intere (chiave normalizzata → split), per tenere nel
     dev o nel test i documenti che l'utente ha indicato come esempio di difficoltà (Cerved, BBVA);
@@ -145,6 +149,7 @@ def assegna_split(
     esito: dict[str, str] = {}
     ordine = sorted(per_gruppo, key=lambda g: (-len(per_gruppo[g]), _ordine_stabile(g, seed)))
     pinned = {f"g-{normalizza_emittente(k)}": v for k, v in (fissati or {}).items()}
+    pinned.update(gruppi_fissi or {})
     for g in [g for g in ordine if g in pinned]:
         for d in per_gruppo[g]:
             esito[d["doc_id"]] = pinned[g]
@@ -180,6 +185,8 @@ def write_splits(
     gruppi: dict[str, str] | None = None,
     duplicati: frozenset[str] = frozenset(),
     fissati: dict[str, str] | None = None,
+    gruppi_fissi: dict[str, str] | None = None,
+    esclusi: dict[str, str] | None = None,
 ) -> dict:
     """doc_id = SHA-256 dei byte del PDF (16 car.); split disgiunti, a gruppi e stabili.
 
@@ -189,17 +196,27 @@ def write_splits(
     """
     docs = list(docs)
     gruppi = gruppi or costruisci_gruppi(docs)
-    split_principali = assegna_split(docs, gruppi, seed=seed, escludi=duplicati, fissati=fissati)
+    esclusi = esclusi or {}
+    split_principali = assegna_split(
+        docs,
+        gruppi,
+        seed=seed,
+        escludi=duplicati | frozenset(esclusi),
+        fissati=fissati,
+        gruppi_fissi=gruppi_fissi,
+    )
 
     righe = []
     for d in docs:
-        ruolo = "duplicato" if d["doc_id"] in duplicati else ruolo_documento(d)
+        ruolo = (
+            "duplicato"
+            if d["doc_id"] in duplicati
+            else esclusi.get(d["doc_id"]) or ruolo_documento(d)
+        )
         split = {
             "principale": split_principali.get(d["doc_id"], "train"),
             "controllo_facile": "train",
-            "fuori_ambito": "escluso",
-            "duplicato": "escluso",
-        }[ruolo]
+        }.get(ruolo, "escluso")
         righe.append(
             {
                 "doc_id": d["doc_id"],
@@ -239,7 +256,7 @@ def verifica_disgiunti(csv_path) -> list[str]:
     problemi: list[str] = []
     per_gruppo: dict[str, set] = defaultdict(set)
     for r in righe:
-        if r["ruolo"] == "principale":
+        if r["ruolo"] == "principale" and r["split"] != "escluso":
             per_gruppo[r["gruppo"]].add(r["split"])
         elif r["split"] in ("dev", "test"):
             problemi.append(f"{r['doc_id']}: ruolo {r['ruolo']} in {r['split']}")
@@ -247,3 +264,102 @@ def verifica_disgiunti(csv_path) -> list[str]:
         f"gruppo {g} in più split: {sorted(s)}" for g, s in per_gruppo.items() if len(s) > 1
     ]
     return problemi
+
+
+def gruppi_congelati(
+    docs: list[dict],
+    coppie: list[tuple[int, int, float]],
+    vecchi: dict[str, dict],
+    duplicati: frozenset[str] = frozenset(),
+    *,
+    max_gruppo_eval: int = MAX_GRUPPO_EVAL,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Gruppi e vincoli per aggiungere documenti senza spostare quelli già assegnati.
+
+    ``vecchi`` è il ``documents.csv`` precedente (``leggi_splits``). Ritorna
+    ``(gruppi, gruppi_fissi, esclusi)``:
+
+    - ``gruppi_fissi``: gruppo → split dei gruppi che contengono già documenti principali assegnati
+      (si identificano per appartenenza, non per nome: il nome di un gruppo unito per
+      quasi-duplicato dipende dall'ordine dei documenti e cambia quando ne arrivano altri);
+    - ``esclusi``: doc_id → ruolo per i documenti NUOVI che non si possono accettare: ``ponte``
+      (unirebbe gruppi già assegnati a split diversi) e ``oltre_tetto`` (gruppo dev/test già pieno:
+      un'emittente non deve occupare più di ``max_gruppo_eval`` documenti di valutazione).
+
+    I documenti vecchi non cambiano mai ruolo né split.
+    """
+    esclusi: dict[str, str] = {}
+    while True:
+        fuori = set(esclusi)
+        coppie_ok = [
+            (i, j, s)
+            for i, j, s in coppie
+            if docs[i]["doc_id"] not in fuori and docs[j]["doc_id"] not in fuori
+        ]
+        gruppi = costruisci_gruppi(docs, coppie_ok)
+        vecchi_split: dict[str, set[str]] = defaultdict(set)
+        nuovi: dict[str, list[str]] = defaultdict(list)
+        for d in docs:
+            i = d["doc_id"]
+            if ruolo_documento(d) != "principale" or i in duplicati or i in esclusi:
+                continue
+            v = vecchi.get(i)
+            if v is None:
+                nuovi[gruppi[i]].append(i)
+            elif v["ruolo"] == "principale" and v["split"] in RAPPORTI:
+                vecchi_split[gruppi[i]].add(v["split"])
+        conflitti = [g for g, s in vecchi_split.items() if len(s) > 1]
+        da_escludere = [i for g in conflitti for i in nuovi[g]]
+        if not conflitti:
+            break
+        if not da_escludere:
+            raise ValueError(
+                f"gruppi già assegnati a split diversi senza documenti nuovi: {conflitti}"
+            )
+        esclusi.update({i: "ponte" for i in da_escludere})
+
+    gruppi_fissi = {g: next(iter(s)) for g, s in vecchi_split.items()}
+    n_vecchi: dict[str, int] = defaultdict(int)
+    for i, v in vecchi.items():
+        if v["ruolo"] == "principale" and v["split"] in RAPPORTI and i in gruppi:
+            n_vecchi[gruppi[i]] += 1
+    for g, split in gruppi_fissi.items():
+        if split == "train":
+            continue
+        posti = max(0, max_gruppo_eval - n_vecchi[g])
+        for i in sorted(nuovi[g])[posti:]:
+            esclusi[i] = "oltre_tetto"
+    return gruppi, gruppi_fissi, esclusi
+
+
+def verifica_congelati(vecchi: dict[str, dict], nuovi: dict[str, dict]) -> list[str]:
+    """Problemi se un documento già assegnato ha cambiato split o ruolo (non deve succedere)."""
+    problemi = []
+    for i, v in vecchi.items():
+        n = nuovi.get(i)
+        if n is None:
+            problemi.append(f"{i}: sparito dal nuovo split")
+        elif (n["split"], n["ruolo"]) != (v["split"], v["ruolo"]):
+            problemi.append(f"{i}: {v['ruolo']}/{v['split']} -> {n['ruolo']}/{n['split']}")
+    return problemi
+
+
+def copie_da_escludere(
+    docs: list[dict],
+    copie: list[tuple[int, int, float]],
+    vecchi: dict[str, dict] | None = None,
+) -> frozenset[str]:
+    """doc_id dei documenti da scartare perché copie di altri (Jaccard alto).
+
+    Tiene sempre il documento già assegnato: se una copia nuova somiglia a un documento che sta già
+    in dev, è la nuova a uscire, altrimenti il dev perderebbe la fonte delle sue domande. Tra due
+    documenti nuovi esce il secondo per ``doc_id``. Le copie già escluse restano escluse.
+    """
+    vecchi = vecchi or {}
+    fuori = {i for i, v in vecchi.items() if v["ruolo"] == "duplicato"}
+    for i, j, _ in copie:
+        a, b = docs[i]["doc_id"], docs[j]["doc_id"]
+        if a in vecchi and b in vecchi:
+            continue  # due documenti già assegnati non si toccano
+        fuori.add(b if (a in vecchi or b not in vecchi) else a)
+    return frozenset(fuori)

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -85,6 +86,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=8)
+    p.add_argument(
+        "--ricalcola",
+        action="store_true",
+        help="ignora il documents.csv esistente: SPOSTA i documenti già assegnati, da evitare "
+        "(di default le assegnazioni esistenti sono congelate e si aggiungono solo i nuovi)",
+    )
     a = p.parse_args(argv)
 
     docs = [json.loads(r) for r in Path(a.manifest).read_text("utf-8").splitlines() if r.strip()]
@@ -101,18 +108,41 @@ def main(argv: list[str] | None = None) -> int:
 
     coppie = dedup.coppie_simili(firme, a.soglia)
     copie = [(i, j, s) for i, j, s in coppie if s >= a.soglia_scarto]
-    gruppi = splits.costruisci_gruppi(docs, coppie)
     fissati = dict(x.split("=", 1) for x in (a.fissa or ["cerved=dev", "bbva=dev"]))
-    duplicati = frozenset(docs[j]["doc_id"] for _, j, _ in copie)
+
+    csv_finale = Path(a.out) / "documents.csv"
+    vecchi = splits.leggi_splits(csv_finale) if csv_finale.is_file() and not a.ricalcola else {}
+    duplicati = splits.copie_da_escludere(docs, copie, vecchi)
+    gruppi_fissi: dict[str, str] = {}
+    esclusi: dict[str, str] = {}
+    if vecchi:
+        gruppi, gruppi_fissi, esclusi = splits.gruppi_congelati(docs, coppie, vecchi, duplicati)
+    else:
+        gruppi = splits.costruisci_gruppi(docs, coppie)
+    csv_nuovo = Path(a.out) / "documents.csv.nuovo"
     riepilogo = splits.write_splits(
         docs,
-        Path(a.out) / "documents.csv",
+        csv_nuovo,
         seed=a.seed,
         gruppi=gruppi,
         duplicati=duplicati,
         fissati=fissati,
+        gruppi_fissi=gruppi_fissi,
+        esclusi=esclusi,
     )
-    problemi = splits.verifica_disgiunti(Path(a.out) / "documents.csv")
+    problemi = splits.verifica_disgiunti(csv_nuovo)
+    if vecchi:  # nessun documento già assegnato deve cambiare split o ruolo
+        problemi += splits.verifica_congelati(vecchi, splits.leggi_splits(csv_nuovo))
+    if problemi:
+        print("PROBLEMI (documents.csv non sostituito, il nuovo è in documents.csv.nuovo):")
+        for riga in problemi:
+            print("  ", riga)
+        return 1
+    if csv_finale.is_file():  # copia di sicurezza di ciò che si sostituisce
+        csv_finale.replace(
+            csv_finale.with_name(f"documents.{datetime.now(UTC):%Y%m%dT%H%M%S}.csv.bak")
+        )
+    csv_nuovo.replace(csv_finale)
 
     n_gruppi = len(set(gruppi.values()))
     info = {
@@ -137,6 +167,12 @@ def main(argv: list[str] | None = None) -> int:
             for i, j, s in coppie
         ],
         "copie_escluse": sorted(duplicati),
+        "congelato": {
+            "documenti_gia_assegnati": len(vecchi),
+            "nuovi": len(docs) - len(vecchi) if vecchi else None,
+            "gruppi_fissi": len(gruppi_fissi),
+            "esclusi_nuovi": esclusi,
+        },
         "default": {
             "contratti": "controllo_facile: train come distrattori, mai in dev/test né nella sintesi",
             "lingue_fuori_ambito": "escluso",
@@ -146,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             "fissati": fissati,
             "max_gruppo_eval": splits.MAX_GRUPPO_EVAL,
         },
-        "problemi": problemi,
+        "problemi": [],
     }
     (Path(a.out) / "dataset.json").write_text(
         json.dumps(info, indent=2, ensure_ascii=False) + "\n", "utf-8"
@@ -157,9 +193,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     for ruolo, per_split in riepilogo.items():
         print(f"  {ruolo}: {per_split}")
-    if problemi:
-        print("PROBLEMI:", *problemi, sep="\n  ")
-        return 1
+    if vecchi:
+        print(
+            f"  congelati {len(vecchi)} documenti; nuovi esclusi: {dict(Counter(esclusi.values()))}"
+        )
     return 0
 
 

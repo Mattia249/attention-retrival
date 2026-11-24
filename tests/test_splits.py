@@ -110,3 +110,92 @@ def test_emittenti_fissate_vanno_dove_richiesto_e_il_resto_si_riequilibra(tmp_pa
     righe = splits.leggi_splits(tmp_path / "d.csv").values()
     assert {r["split"] for r in righe if r["emittente"].startswith("BBVA")} == {"dev"}
     assert splits.verifica_disgiunti(tmp_path / "d.csv") == []
+
+
+def _scrivi(docs, percorso, **kw):
+    splits.write_splits(docs, percorso, seed=3, **kw)
+    return splits.leggi_splits(percorso)
+
+
+def _aggiungi(vecchi_csv, tutti, nuovo_csv, coppie=(), duplicati=frozenset()):
+    """Rifà lo split con il congelamento, come scripts/prepara_dataset.py."""
+    vecchi = splits.leggi_splits(vecchi_csv)
+    gruppi, fissi, esclusi = splits.gruppi_congelati(tutti, list(coppie), vecchi, duplicati)
+    splits.write_splits(
+        tutti,
+        nuovo_csv,
+        seed=3,
+        gruppi=gruppi,
+        duplicati=duplicati,
+        gruppi_fissi=fissi,
+        esclusi=esclusi,
+    )
+    return vecchi, splits.leggi_splits(nuovo_csv), esclusi
+
+
+def test_aggiungere_documenti_non_sposta_quelli_gia_assegnati(tmp_path):
+    base = _corpus(40, 2)
+    _scrivi(base, tmp_path / "a.csv")
+    nuovi = [_doc(9000 + i, f"Nuova {i} S.p.A.", "ricerca_settore", "it") for i in range(30)]
+    # due documenti nuovi di un'emittente già in train e uno di un'emittente già in dev
+    righe = splits.leggi_splits(tmp_path / "a.csv")
+    em_train = next(r["emittente"] for r in righe.values() if r["split"] == "train")
+    em_dev = next(r["emittente"] for r in righe.values() if r["split"] == "dev")
+    extra = [_doc(9100, em_train), _doc(9101, em_dev)]
+    vecchi, nuovo, esclusi = _aggiungi(tmp_path / "a.csv", base + nuovi + extra, tmp_path / "b.csv")
+    assert splits.verifica_congelati(vecchi, nuovo) == []
+    assert splits.verifica_disgiunti(tmp_path / "b.csv") == []
+    assert nuovo[f"{9100:016x}"]["split"] == "train"  # segue il suo gruppo
+    assert nuovo[f"{9101:016x}"]["split"] == "dev"  # il gruppo dev aveva 2 documenti: c'è posto
+    assert {nuovo[d["doc_id"]]["split"] for d in nuovi} >= {
+        "train",
+        "dev",
+    }  # i gruppi nuovi si distribuiscono
+    assert esclusi == {}
+
+
+def test_un_gruppo_di_valutazione_pieno_non_accoglie_altri_documenti(tmp_path):
+    base = _corpus(40, 3)  # 3 per emittente = il tetto
+    _scrivi(base, tmp_path / "a.csv")
+    righe = splits.leggi_splits(tmp_path / "a.csv")
+    em_dev = next(r["emittente"] for r in righe.values() if r["split"] == "dev")
+    extra = [_doc(9200, em_dev), _doc(9201, em_dev)]
+    vecchi, nuovo, esclusi = _aggiungi(tmp_path / "a.csv", base + extra, tmp_path / "b.csv")
+    assert esclusi == {f"{9200:016x}": "oltre_tetto", f"{9201:016x}": "oltre_tetto"}
+    assert (
+        nuovo[f"{9200:016x}"]["split"] == "escluso"
+        and nuovo[f"{9200:016x}"]["ruolo"] == "oltre_tetto"
+    )
+    assert splits.verifica_congelati(vecchi, nuovo) == []
+    assert splits.verifica_disgiunti(tmp_path / "b.csv") == []
+
+
+def test_un_documento_ponte_tra_gruppi_in_split_diversi_viene_escluso(tmp_path):
+    base = _corpus(40, 2)
+    _scrivi(base, tmp_path / "a.csv")
+    righe = splits.leggi_splits(tmp_path / "a.csv")
+    in_train = next(d for d in base if righe[d["doc_id"]]["split"] == "train")
+    in_dev = next(d for d in base if righe[d["doc_id"]]["split"] == "dev")
+    ponte = _doc(9300, "Ponte S.p.A.")
+    tutti = [*base, ponte]
+    idx = {d["doc_id"]: n for n, d in enumerate(tutti)}
+    coppie = [
+        (idx[in_train["doc_id"]], idx[ponte["doc_id"]], 0.7),
+        (idx[in_dev["doc_id"]], idx[ponte["doc_id"]], 0.7),
+    ]
+    vecchi, nuovo, esclusi = _aggiungi(tmp_path / "a.csv", tutti, tmp_path / "b.csv", coppie)
+    assert esclusi == {ponte["doc_id"]: "ponte"}
+    assert splits.verifica_congelati(vecchi, nuovo) == []
+    assert splits.verifica_disgiunti(tmp_path / "b.csv") == []
+
+
+def test_una_copia_nuova_esce_e_il_documento_gia_assegnato_resta():
+    vecchio, nuovo = _doc(1, "A S.p.A."), _doc(2, "B S.p.A.")
+    docs = [vecchio, nuovo]  # ordinati per doc_id: il vecchio ha l'indice minore
+    vecchi = {vecchio["doc_id"]: {"split": "dev", "ruolo": "principale"}}
+    assert splits.copie_da_escludere(docs, [(0, 1, 0.95)], vecchi) == {nuovo["doc_id"]}
+    # se il nuovo ha il doc_id più piccolo, esce comunque lui
+    docs2 = [nuovo, vecchio]
+    assert splits.copie_da_escludere(docs2, [(0, 1, 0.95)], vecchi) == {nuovo["doc_id"]}
+    # senza storia, come prima: esce il secondo
+    assert splits.copie_da_escludere(docs, [(0, 1, 0.95)]) == {nuovo["doc_id"]}

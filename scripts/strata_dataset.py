@@ -115,6 +115,7 @@ def carica_documenti(
                 },
                 lingua=r["lingua"],
                 righe_tabella=synth.righe_di_tabella(cart),
+                intestazioni=synth.intestazioni_di_tabella(cart),
                 split=split,
             )
         )

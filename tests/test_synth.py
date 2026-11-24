@@ -54,8 +54,14 @@ class _Stub(BaseHTTPRequestHandler):
         corpo = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         type(self).chiamate.append(corpo)
         if type(self).rotto:
-            return self._json({"choices": [{"message": {"content": "Non so che dire."},
-                                            "finish_reason": "length"}], "usage": {}})
+            return self._json(
+                {
+                    "choices": [
+                        {"message": {"content": "Non so che dire."}, "finish_reason": "length"}
+                    ],
+                    "usage": {},
+                }
+            )
         utente = corpo["messages"][-1]["content"]
         righe = utente.splitlines()
         linea = next(r for r in righe if "parametro P" in r)
@@ -267,8 +273,94 @@ def test_la_generazione_si_ferma_se_il_modello_non_rende_nulla(tmp_path, server)
     d = synth.DocumentoSintesi(
         doc_id="e" * 16, testo=_testo(40), meta={"emittente": "X"}, lingua="it"
     )
-    st = synth.genera([d], synth.ClientStrata(server), tmp_path, "rotto", obiettivo=50,
-                      token_finestra=400, finestre_per_documento=30, seed=1)
+    st = synth.genera(
+        [d],
+        synth.ClientStrata(server),
+        tmp_path,
+        "rotto",
+        obiettivo=50,
+        token_finestra=400,
+        finestre_per_documento=30,
+        seed=1,
+    )
     assert st["finestre"] == synth.FINESTRA_CONTROLLO and "interrotto" in st
     riga = synth._leggi_jsonl(tmp_path / "rotto.tentativi.jsonl")[0]
     assert riga["grezzo"] == "Non so che dire." and riga["finish"] == "length"
+
+
+def test_pianificazione_senza_finestre_doppie():
+    # documenti con poche finestre rispetto alla richiesta: il campionamento sparso non deve ripetersi
+    for n_pagine in (35, 29, 21, 36):
+        d = synth.DocumentoSintesi(doc_id="p" * 16, testo=_testo(n_pagine), meta={}, lingua="it")
+        for seed in range(30):
+            piano = synth.pianifica_finestre([d], token_finestra=400, per_documento=16, seed=seed)
+            assert len({f.wid for _, f in piano}) == len(piano)
+
+
+def test_intestazione_della_tabella_per_geometria(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    def blk(i, page, bbox, tipo, cs=-1, ce=-1):
+        x0, y0, x1, y1 = bbox
+        return {
+            "block_id": i,
+            "page": page,
+            "x0": x0,
+            "y0": y0,
+            "x1": x1,
+            "y1": y1,
+            "type": tipo,
+            "char_start": cs,
+            "char_end": ce,
+        }
+
+    righe = [
+        blk(0, 0, (0, 0, 100, 40), "table"),
+        blk(1, 0, (0, 0, 100, 10), "table_row", 10, 30),  # intestazione tabella A
+        blk(2, 0, (0, 10, 100, 20), "table_row", 31, 50),
+        blk(3, 0, (0, 20, 100, 30), "table_row", 51, 70),
+        blk(4, 0, (0, 50, 100, 80), "table"),
+        blk(
+            5, 0, (0, 50, 100, 60), "table_row", 71, 90
+        ),  # intestazione tabella B (senza blocco in mezzo)
+        blk(6, 0, (0, 60, 100, 70), "table_row", 91, 110),
+        blk(7, 1, (0, 0, 100, 10), "table_row", 120, 130),  # riga senza tabella: resta fuori
+    ]
+    (tmp_path / "blocks.parquet").parent.mkdir(exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(righe), tmp_path / "blocks.parquet")
+    inte = synth.intestazioni_di_tabella(tmp_path)
+    assert inte[(51, 70)] == (10, 30) and inte[(31, 50)] == (10, 30)
+    assert inte[(91, 110)] == (71, 90) and (120, 130) not in inte
+    assert synth.intestazione_della_risposta((55, 65), inte) == (10, 30)
+    assert synth.intestazione_della_risposta((12, 20), inte) is None  # è l'intestazione stessa
+    assert synth.intestazione_della_risposta((200, 210), inte) is None
+
+
+def test_la_riga_di_tabella_porta_l_intestazione_tra_gli_span(tmp_path, server):
+    d = _doc()
+    # ogni riga "parametro P<n>" diventa una riga di tabella; l'intestazione è la prima riga del brano
+    s0 = d.testo.index("Il costruttore garantisce")
+    e0 = s0 + len(RIGHE_FILLER[0])
+    righe = []
+    for riga in d.testo.splitlines(keepends=True):
+        if "parametro P" in riga:
+            a = d.testo.index(riga)
+            righe.append((a, a + len(riga.rstrip("\n"))))
+    d.righe_tabella = righe
+    d.intestazioni = {r: (s0, e0) for r in righe}
+    synth.genera(
+        [d],
+        synth.ClientStrata(server),
+        tmp_path,
+        "tab",
+        obiettivo=3,
+        token_finestra=400,
+        finestre_per_documento=10,
+        seed=1,
+    )
+    recs = synth._leggi_jsonl(tmp_path / "tab.jsonl")
+    assert recs and all(r["type"] == "tabella" for r in recs)
+    for r in recs:
+        assert r["answer_char_spans"][1] == [s0, e0] and r["header_text"] == RIGHE_FILLER[0]
+        assert r["answer_char_spans"][0] != r["answer_char_spans"][1]

@@ -28,7 +28,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-PROMPT_VERSION = "p1"
+PROMPT_VERSION = (
+    "p2"  # p2: righe di tabella con etichetta+colonna nella domanda, intestazione negli span
+)
 PAGE_MARKER_RE = re.compile(r"^\[\[pagina (\d+)\]\]$", re.MULTILINE)
 CARATTERI_PER_TOKEN = (
     3.0  # prudente: tabelle e numeri costano più dei 3,5-4 dell'inglese discorsivo
@@ -47,8 +49,62 @@ _DIPENDENTE = re.compile(
 )
 
 _STOP = {
-    "it": ["il", "lo", "la", "i", "gli", "le", "di", "del", "della", "dei", "delle", "che", "per", "con", "non", "una", "un", "è", "sono", "nel", "nella", "e", "in", "da", "al", "alla", "come", "più", "anno"],
-    "en": ["the", "of", "and", "to", "in", "is", "are", "for", "with", "that", "this", "was", "were", "by", "on", "as", "at", "from", "or", "be", "it", "an", "which"],
+    "it": [
+        "il",
+        "lo",
+        "la",
+        "i",
+        "gli",
+        "le",
+        "di",
+        "del",
+        "della",
+        "dei",
+        "delle",
+        "che",
+        "per",
+        "con",
+        "non",
+        "una",
+        "un",
+        "è",
+        "sono",
+        "nel",
+        "nella",
+        "e",
+        "in",
+        "da",
+        "al",
+        "alla",
+        "come",
+        "più",
+        "anno",
+    ],
+    "en": [
+        "the",
+        "of",
+        "and",
+        "to",
+        "in",
+        "is",
+        "are",
+        "for",
+        "with",
+        "that",
+        "this",
+        "was",
+        "were",
+        "by",
+        "on",
+        "as",
+        "at",
+        "from",
+        "or",
+        "be",
+        "it",
+        "an",
+        "which",
+    ],
 }
 
 
@@ -144,7 +200,10 @@ _ISTRUZIONI = {
         "3. Non ricopiare nella domanda più di 5 parole di fila dalla risposta.\n"
         "4. Preferisci fatti precisi: numeri, date, condizioni, nomi, valori di tabella. Se nel brano ci "
         "sono tabelle, almeno una domanda deve avere come risposta una riga di tabella.\n"
-        "5. Rispondi SOLO con un oggetto JSON: "
+        "5. Se la risposta è una riga di tabella, la domanda deve nominare l'etichetta di quella riga "
+        "e la colonna richiesta (anno, periodo o categoria), così che il numero giusto sia "
+        "identificabile; la citazione deve contenere l'etichetta della riga.\n"
+        "6. Rispondi SOLO con un oggetto JSON: "
         '{{"domande": [{{"domanda": "...", "citazione": "..."}}]}}'
     ),
     "en": (
@@ -161,7 +220,10 @@ _ISTRUZIONI = {
         "3. Do not copy more than 5 consecutive words of the answer into the question.\n"
         "4. Prefer precise facts: numbers, dates, conditions, names, table values. If the passage has "
         "tables, at least one question must have a table row as its answer.\n"
-        "5. Reply with ONLY a JSON object: "
+        "5. If the answer is a table row, the question must name that row's label and the column "
+        "asked for (year, period or category) so that the right number is identifiable; the quote "
+        "must contain the row label.\n"
+        "6. Reply with ONLY a JSON object: "
         '{{"questions": [{{"question": "...", "quote": "..."}}]}}'
     ),
 }
@@ -242,9 +304,19 @@ def _chiave(s: str) -> str:
 
 _TRADUZIONE = str.maketrans(
     {
-        "“": '"', "”": '"', "„": '"', "«": '"', "»": '"',
-        "‘": "'", "’": "'", "`": "'",
-        "–": "-", "—": "-", "‐": "-", "‑": "-", "−": "-",
+        "“": '"',
+        "”": '"',
+        "„": '"',
+        "«": '"',
+        "»": '"',
+        "‘": "'",
+        "’": "'",
+        "`": "'",
+        "–": "-",
+        "—": "-",
+        "‐": "-",
+        "‑": "-",
+        "−": "-",
         "­": "",
     }
 )
@@ -369,6 +441,61 @@ def righe_di_tabella(cartella_estratta: Path) -> list[tuple[int, int]]:
     )
 
 
+def intestazioni_di_tabella(cartella_estratta: Path) -> dict[tuple[int, int], tuple[int, int]]:
+    """Riga di tabella -> prima riga della sua tabella (l'intestazione di colonna, di norma).
+
+    Le righe non portano l'id della tabella e tabelle diverse si susseguono nell'ordine dei blocchi,
+    quindi l'appartenenza si decide per geometria: il centro della riga cade nella bbox di un blocco
+    ``table`` della stessa pagina (la più piccola, se annidate). Le righe senza tabella restano fuori.
+    """
+    import pyarrow.parquet as pq
+
+    f = cartella_estratta / "blocks.parquet"
+    if not f.is_file():
+        return {}
+    colonne = ["block_id", "page", "x0", "y0", "x1", "y1", "type", "char_start", "char_end"]
+    t = pq.read_table(f, columns=colonne).to_pylist()
+    tabelle: dict[int, list[dict]] = {}
+    for b in t:
+        if b["type"] == "table":
+            tabelle.setdefault(b["page"], []).append(b)
+    gruppi: dict[tuple[int, int], list[dict]] = {}
+    for b in t:
+        if b["type"] != "table_row" or b["char_start"] < 0:
+            continue
+        cx, cy = (b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2
+        candidate = [
+            tb
+            for tb in tabelle.get(b["page"], [])
+            if tb["x0"] <= cx <= tb["x1"] and tb["y0"] <= cy <= tb["y1"]
+        ]
+        if not candidate:
+            continue
+        migliore = min(candidate, key=lambda tb: (tb["x1"] - tb["x0"]) * (tb["y1"] - tb["y0"]))
+        gruppi.setdefault((b["page"], migliore["block_id"]), []).append(b)
+    out = {}
+    for righe in gruppi.values():
+        righe.sort(key=lambda b: b["char_start"])
+        testa = (righe[0]["char_start"], righe[0]["char_end"])
+        for b in righe:
+            out[(b["char_start"], b["char_end"])] = testa
+    return out
+
+
+def intestazione_della_risposta(
+    span: tuple[int, int], intestazioni: dict[tuple[int, int], tuple[int, int]]
+) -> tuple[int, int] | None:
+    """Intestazione della tabella a cui appartiene la riga che contiene la risposta.
+
+    ``None`` se la risposta non cade in una riga di tabella nota o se è essa stessa l'intestazione.
+    """
+    s, e = span
+    for (a, b), testa in intestazioni.items():
+        if a < e and s < b:  # la riga si sovrappone alla risposta
+            return None if testa == (a, b) or (s < testa[1] and testa[0] < e) else testa
+    return None
+
+
 # ----------------------------------------------------------------------------------
 # client
 # ----------------------------------------------------------------------------------
@@ -461,6 +588,7 @@ class DocumentoSintesi:
     meta: dict
     lingua: str
     righe_tabella: list[tuple[int, int]] = field(default_factory=list)
+    intestazioni: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
     split: str = "dev"
 
 
@@ -493,7 +621,12 @@ def pianifica_finestre(
         fin = finestre_documento(d.doc_id, d.testo, token_finestra=token_finestra)
         if len(fin) > per_documento:  # sparse: una ogni tanto, non le prime
             passo = len(fin) / per_documento
-            fin = [fin[int(i * passo + rng.random() * passo)] for i in range(per_documento)]
+            # intervalli [floor(i*passo), floor((i+1)*passo)) disgiunti e non vuoti (passo > 1):
+            # niente finestre doppie
+            fin = [
+                fin[rng.randrange(int(i * passo), max(int(i * passo) + 1, int((i + 1) * passo)))]
+                for i in range(per_documento)
+            ]
         rng.shuffle(fin)
         code.append([(d, f) for f in fin])
     rng.shuffle(code)
@@ -558,7 +691,9 @@ def genera(
     visti = {_chiave(r["question"]).lower() for r in accettate}
     tetto = max_per_documento or max(4, -(-3 * obiettivo // (2 * max(len(docs), 1))))
     stat = {"finestre": 0, "json_non_valido": 0, "scartate": {}, "accettate_ora": 0, "errori": 0}
-    recenti: list[tuple[int, bool, bool]] = []  # (accettate, json non valido, troncata) per finestra
+    recenti: list[
+        tuple[int, bool, bool]
+    ] = []  # (accettate, json non valido, troncata) per finestra
 
     for d, fin in pianifica_finestre(
         docs, token_finestra=token_finestra, per_documento=finestre_per_documento, seed=seed
@@ -590,7 +725,9 @@ def genera(
             "prompt_token": ris["prompt_token"],
             "output_token": ris["output_token"],
             "finish": ris["finish"],
-            "grezzo": ris["testo"][:8000],  # per riprovare il confronto offline con un normalizzatore migliore
+            "grezzo": ris["testo"][
+                :8000
+            ],  # per riprovare il confronto offline con un normalizzatore migliore
             "proposte": 0,
             "accettate": 0,
             "scarti": [],
@@ -616,13 +753,19 @@ def genera(
                 "sy-"
                 + hashlib.sha1(f"{nome_run}:{d.doc_id}:{span}:{domanda}".encode()).hexdigest()[:10]
             )
+            tipo = tipo_della_risposta(span, d.righe_tabella)
+            testa = intestazione_della_risposta(span, d.intestazioni) if tipo == "tabella" else None
             rec = {
                 "qid": qid,
                 "doc_id": d.doc_id,
-                "type": tipo_della_risposta(span, d.righe_tabella),
+                "type": tipo,
                 "question": domanda,
-                "answer_char_spans": [list(span)],
-                "answer_text": d.testo[span[0] : span[1]],  # il testo vero, non la copia del modello
+                # risposta per prima; per le righe di tabella segue l'intestazione della tabella
+                "answer_char_spans": [list(span)] + ([list(testa)] if testa else []),
+                "answer_text": d.testo[
+                    span[0] : span[1]
+                ],  # il testo vero, non la copia del modello
+                "header_text": d.testo[testa[0] : testa[1]] if testa else None,
                 "hop2": None,
                 "lingua": d.lingua,
                 "generator": {
@@ -643,16 +786,15 @@ def genera(
             stat["accettate_ora"] += 1
         _accoda(f_try, riga)
         tentate.add(fin.wid)
-        recenti.append(
-            (riga["accettate"], obj is None, ris["finish"] == "length")
-        )
+        recenti.append((riga["accettate"], obj is None, ris["finish"] == "length"))
         del recenti[:-FINESTRA_CONTROLLO]
         causa = _causa_interruzione(recenti)
         if causa:
             stat["interrotto"] = causa
             break
         if avanzamento:
-            avanzamento({"accettate": len(accettate), "finestre": stat["finestre"], **riga})
+            # il totale va per ultimo: ``riga["accettate"]`` è il conto della sola finestra
+            avanzamento({**riga, "accettate": len(accettate), "finestre": stat["finestre"]})
     stat["accettate_totali"] = len(accettate)
     return stat
 

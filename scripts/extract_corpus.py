@@ -20,9 +20,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -39,6 +42,7 @@ import new_run  # noqa: E402
 from ar.ingest.extract import (  # noqa: E402
     BLOCK_COLUMNS,
     WORD_COLUMNS,
+    PyMuPdfLayout,
     blocks_as_dicts,
     extract_pdf,
     validate_extraction,
@@ -85,7 +89,14 @@ def elabora(lavoro: tuple[dict, str, bool]) -> tuple[dict, str]:
         )
     lang = rec.get("lang") or rec.get("lingua_rilevata") or rec.get("lingua") or "it"
     titolo = rec.get("title") or rec.get("titolo")
-    doc = extract_pdf(pdf, lang=lang, title=titolo)
+    # usate dal sottoprocesso di ``in_sottoprocesso`` per superare le pagine che fanno cadere MuPDF
+    saltate = sorted(
+        int(x) for x in os.environ.get("AR_PAGINE_SENZA_TABELLE", "").split(",") if x.strip()
+    )
+    layout = PyMuPdfLayout(
+        pagine_senza_tabelle=saltate, sentinella=os.environ.get("AR_SENTINELLA") or None
+    )
+    doc = extract_pdf(pdf, layout, lang=lang, title=titolo)
     controllo = validate_extraction(doc)
     n_token = len(_tokenizer()(doc.text).input_ids) if not no_tokens else None
 
@@ -93,6 +104,8 @@ def elabora(lavoro: tuple[dict, str, bool]) -> tuple[dict, str]:
     scrivi_parquet(blocks_as_dicts(doc), BLOCK_COLUMNS, cartella / "blocks.parquet")
     scrivi_parquet(words_as_dicts(doc), WORD_COLUMNS, cartella / "words.parquet")
     cartella.mkdir(parents=True, exist_ok=True)
+    if saltate:
+        (cartella / "pagine_senza_tabelle.json").write_text(json.dumps(saltate), encoding="utf-8")
     (cartella / "text.txt").write_text(doc.text, encoding="utf-8")
 
     riga = {
@@ -112,6 +125,7 @@ def elabora(lavoro: tuple[dict, str, bool]) -> tuple[dict, str]:
         "valido": controllo["valido"],
         "problemi": len(controllo["problemi"]),
         "esito": "ok" if controllo["valido"] else "DA RIVEDERE",
+        "pagine_senza_tabelle": saltate,
     }
     testo = (
         f"{doc.doc_id} {doc.title[:32]:<32} p{doc.n_pages:>4} b{controllo['blocchi']:>5} "
@@ -121,26 +135,90 @@ def elabora(lavoro: tuple[dict, str, bool]) -> tuple[dict, str]:
     return riga, testo
 
 
-def in_sottoprocesso(rec: dict, manifest: str, out: str, no_tokens: bool) -> tuple[dict, str]:
-    """Estrae un documento in un processo a parte e ne legge la riga (``@@`` + JSON)."""
+def timeout_documento(rec: dict) -> int:
+    """Secondi concessi a un documento: 60 minuti, o 12 s a pagina (misurati ~3,7 s/pagina per processo).
+
+    Un tetto fisso uccideva i documenti più lunghi (oltre ~900 pagine) dopo un'ora di lavoro sprecato.
+    """
+    return max(3600, 12 * int(rec.get("pagine") or 0) + 600)
+
+
+# uscite di un processo morto per violazione di accesso nativa (Windows, in unsigned e signed; SIGSEGV)
+CRASH_NATIVI = {0xC0000005, -1073741819, -11, 139}
+MAX_RITENTATIVI = 6
+
+
+def pagina_in_crash(sentinella: Path) -> int | None:
+    """Pagina scritta in ``sentinella`` prima del crash (None se manca o è illeggibile)."""
+    try:
+        return int(sentinella.read_text("utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def in_sottoprocesso(
+    rec: dict, manifest: str, out: str, no_tokens: bool, saltate_iniziali: Iterable[int] = ()
+) -> tuple[dict, str]:
+    """Estrae un documento in un processo a parte e ne legge la riga (``@@`` + JSON).
+
+    Se MuPDF cade con una violazione di accesso dentro ``find_tables`` (succede su pagine precise di
+    alcuni PDF) il documento si rifà saltando le tabelle di quella pagina: si perde una pagina di
+    tabelle, non il documento. Le pagine saltate sono scritte in ``pagine_senza_tabelle.json``.
+    ``saltate_iniziali`` (di solito da ``scripts/sonda_tabelle.py``) evita di scoprirle una a una:
+    ogni crash costerebbe un'estrazione intera da pagina 0.
+    """
     cmd = [sys.executable, str(Path(__file__).resolve()), "--manifest", manifest,
            "--um-documento", rec["doc_id"], "--out", out]
     if no_tokens:
         cmd.append("--no-tokens")
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=3600, check=False)
-        for linea in reversed(r.stdout.splitlines()):
-            if linea.startswith("@@"):
-                d = json.loads(linea[2:])
-                return d["riga"], d["testo"]
-        causa = f"uscita {r.returncode}"
-    except subprocess.TimeoutExpired:
-        causa = "oltre 60 minuti"
+    saltate: list[int] = sorted(set(saltate_iniziali))
+    causa = "?"
+    with tempfile.TemporaryDirectory(prefix="ar-sentinella-") as tmp:
+        sentinella = Path(tmp) / "pagina.txt"
+        for _ in range(MAX_RITENTATIVI):
+            env = {**os.environ, "AR_SENTINELLA": str(sentinella),
+                   "AR_PAGINE_SENZA_TABELLE": ",".join(map(str, saltate))}
+            sentinella.unlink(missing_ok=True)
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=timeout_documento(rec), check=False,
+                                   env=env)
+            except subprocess.TimeoutExpired:
+                causa = f"oltre {timeout_documento(rec) // 60} minuti"
+                break
+            for linea in reversed(r.stdout.splitlines()):
+                if linea.startswith("@@"):
+                    d = json.loads(linea[2:])
+                    return d["riga"], d["testo"]
+            causa = f"uscita {r.returncode}"
+            pagina = pagina_in_crash(sentinella)
+            if r.returncode not in CRASH_NATIVI or pagina is None or pagina in saltate:
+                break
+            saltate.append(pagina)
+    if saltate:
+        causa += f"; pagine senza tabelle provate: {sorted(saltate)}"
     return (
         {"doc_id": rec["doc_id"], "titolo": rec.get("titolo"), "esito": f"CRASH ({causa})"},
         f"{rec['doc_id']} CRASH ({causa})",
     )
+
+
+def scrivi_counts_csv(righe: list[dict], path: Path) -> None:
+    """``counts.csv`` con le virgole dei titoli tra virgolette e le colonne di *tutte* le righe.
+
+    Le righe di un documento in CRASH hanno poche chiavi (e un testo con virgole): usare le chiavi
+    della prima riga spostava le colonne di tutte le altre.
+    """
+    import csv
+
+    colonne: list[str] = []
+    for r in righe:
+        colonne += [k for k in r if k not in colonne]
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=colonne, restval="")
+        w.writeheader()
+        for r in righe:
+            w.writerow({k: json.dumps(v) if isinstance(v, list) else v for k, v in r.items()})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -159,7 +237,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--split", default="", help="es. dev o dev,test (richiede --split-csv)")
     p.add_argument("--ruoli", default="principale", help="ruoli ammessi con --split-csv")
     p.add_argument("--saltare-esistenti", action="store_true", help="salta i doc_id già in --out/<id>/text.txt")
+    p.add_argument(
+        "--pagine-senza-tabelle",
+        default="",
+        help="JSON {doc_id: [pagine da 0]}: pagine su cui saltare find_tables fin dall'inizio",
+    )
     a = p.parse_args(argv)
+    da_saltare: dict[str, list[int]] = {}
+    if a.pagine_senza_tabelle:
+        da_saltare = json.loads(Path(a.pagine_senza_tabelle).read_text("utf-8"))
 
     manifest = Path(a.manifest)
     if not manifest.is_file():
@@ -203,7 +289,10 @@ def main(argv: list[str] | None = None) -> int:
         # un sottoprocesso per documento: un crash di MuPDF o di memoria perde un solo documento
         with ThreadPoolExecutor(max_workers=a.workers) as ex:
             risultati = ex.map(
-                lambda lv: in_sottoprocesso(lv[0], a.manifest, lv[1], lv[2]), lavori
+                lambda lv: in_sottoprocesso(
+                    lv[0], a.manifest, lv[1], lv[2], da_saltare.get(lv[0]["doc_id"], ())
+                ),
+                lavori,
             )
             for riga, riga_testo in risultati:
                 righe.append(riga)

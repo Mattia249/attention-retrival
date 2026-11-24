@@ -134,12 +134,19 @@ class PyMuPdfLayout:
         use_tables: bool = True,
         min_table_rows: int = 2,
         table_row_sep: str = " | ",
+        pagine_senza_tabelle: Iterable[int] = (),
+        sentinella: str | Path | None = None,
     ) -> None:
         self.column_gap_fraction = column_gap_fraction
         self.heading_size_factor = heading_size_factor
         self.use_tables = use_tables
         self.min_table_rows = min_table_rows
         self.table_row_sep = table_row_sep
+        # pagine (da 0) su cui ``find_tables`` manda in crash MuPDF (violazione di accesso nativa,
+        # non catturabile): si estrae il resto della pagina senza tabelle
+        self.pagine_senza_tabelle = frozenset(pagine_senza_tabelle)
+        # file in cui si scrive la pagina prima di ``find_tables``: dopo un crash dice dov'era
+        self.sentinella = Path(sentinella) if sentinella else None
 
     # ------------------------------------------------------------------ pubblica
 
@@ -147,7 +154,7 @@ class PyMuPdfLayout:
         """Blocchi della pagina in ordine di lettura, senza offset di carattere."""
         raws = self._blocchi_di_testo(page)
         figure = self._figure(page)
-        tabelle = self._tabelle(page) if self.use_tables else []
+        tabelle = self._tabelle_protette(page) if self.use_tables else []
 
         occupied = [t.bbox for t in tabelle] + [f.bbox for f in figure]
         raws = [r for r in raws if not self._coperto(r.bbox, occupied)]
@@ -226,6 +233,14 @@ class PyMuPdfLayout:
             if dimensioni:
                 out[i] = _mediana(sorted(dimensioni))
         return out
+
+    def _tabelle_protette(self, page) -> list:
+        """``_tabelle`` salvo le pagine note per far cadere MuPDF; annota la pagina in corso."""
+        if page.number in self.pagine_senza_tabelle:
+            return []
+        if self.sentinella is not None:
+            self.sentinella.write_text(str(page.number), encoding="utf-8")
+        return self._tabelle(page)
 
     def _tabelle(self, page) -> list:
         """Blocchi ``table`` + ``table_row`` dalle tabelle trovate da PyMuPDF."""
