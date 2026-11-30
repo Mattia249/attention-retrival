@@ -22,11 +22,11 @@ from ar.search.submodular_decoder import _insert_interval, _new_unique_tokens, r
 
 @dataclass(frozen=True)
 class RerankerFusionConfig:
-    """Calibrated hyperparameters for opt-in Stage-2 reranking (locked on dev1)."""
+    """Calibrated hyperparameters for opt-in Stage-2 reranking (locked on dev1_sviluppo)."""
 
-    top_k: int = 32
+    top_k: int = 48
     max_length: int = 320
-    s1_weight: float = 0.50
+    s1_weight: float = 0.45
     s1_rank_scale: float = 10.0
     include_doc_header: bool = True
     doc_header_chars: int = 240

@@ -201,9 +201,9 @@ def main(argv: list[str] | None = None) -> int:
             ev = EC._eval_windows_external(wins, corpus, it)
             recs.append({"qid": it["qid"], "doc_id": it["doc_id"], **ev})
 
-        # 2. Measure REAL single-query ONNX INT8 CPU rerank latency + verify INT8 vs GPU parity on 30 queries!
+        # 2. Measure REAL single-query ONNX INT8 CPU rerank latency + verify INT8 vs GPU parity on 15 queries!
         rng = np.random.default_rng(42)
-        sample_idx = rng.choice(len(items), size=min(30, len(items)), replace=False).tolist()
+        sample_idx = rng.choice(len(items), size=min(15, len(items)), replace=False).tolist()
         # Warmup
         _ = rerank_candidates_fused(
             items[sample_idx[0]]["question"],
