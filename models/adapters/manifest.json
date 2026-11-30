@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "description": "Trained LoRA adapters for Attention-Retrieval (Stage-1 chunk-free ColBERT + opt-in Stage-2 multilingual reranker). Run `python scripts/setup_models.py` to merge WiSE-FT weights and export CPU ONNX INT8 models into models/built/.",
+  "colbert": {
+    "base_model": "lightonai/mLateOn",
+    "license": "Apache-2.0",
+    "adapter_file": "colbert_mlateon_ep2.pt",
+    "size_mb": 44.21,
+    "sha256": "22c8f20eb0ce3c400acff403ddbd925d761b7fea44662ff81c457aefc1be1efe",
+    "wise_ft_alpha": 0.75,
+    "onnx_file": "model_int8.onnx",
+    "notes": "Distilled on multilingual long-doc hard negatives + KL/MarginMSE/InfoNCE; WiSE-FT alpha=0.75 preserves OOD generalization."
+  },
+  "reranker": {
+    "base_model": "Horizon-Labs/multilingual-reranker-small",
+    "license": "Apache-2.0",
+    "adapter_file": "reranker_modernbert_ep2.pt",
+    "size_mb": 9.39,
+    "sha256": "cb1606b0a68a2f100e7de8e9cf17d67e68a541d8503659eec02dfd52ad121c7d",
+    "wise_ft_alpha": 1.0,
+    "onnx_file": "model_int8.onnx",
+    "notes": "Opt-in Stage-2 cross-encoder distilled from Qwen3-Reranker-4B (~240K pairs) with anti-preamble document-header augmentation. Disabled by default."
+  },
+  "defaults": {
+    "phase_a": {
+      "lam": 0.5,
+      "alpha_cond": 0.80,
+      "gamma_hdr": 0.90,
+      "hdr_weight_floor": 0.05,
+      "hdr_power": 2.0,
+      "gamma_sub": 1.0,
+      "len_penalty": 0.10,
+      "overlap_defer_frac": 0.70,
+      "w_lex": 0.25,
+      "lex_inject_k": 32,
+      "budget_tokens": 2048
+    },
+    "phase_b_opt_in": {
+      "top_k": 48,
+      "max_length": 320,
+      "s1_weight": 0.45,
+      "overlap_defer_frac": 0.70,
+      "len_penalty": 0.05,
+      "budget_tokens": 2048
+    }
+  }
+}

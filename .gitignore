@@ -34,3 +34,7 @@ context-minimal.json
 *.dll
 *.so
 *.obj
+
+# Modelli materializzati (rigenerati da models/adapters/ via scripts/setup_models.py) e KB locali
+/models/built/
+/kb/
