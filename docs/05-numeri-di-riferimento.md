@@ -43,6 +43,8 @@ Questi valori sono i default di `configs/` (vedi [01-architettura-e-repository.m
 
 ## 2. Latenza, singolo hop (budget p95)
 
+I budget valgono per la **GPU** (RTX 3090); l'inferenza su CPU è rinviata ([03 §Ambito attuale](03-roadmap-e-sprint.md#ambito-attuale-gpu-prima-cpu-dopo)).
+
 | Passo | 10M | 50M | 10M con stadio 1.5 | 50M con stadio 1.5 |
 | --- | --- | --- | --- | --- |
 | Codifica della query (layer 1..L) | 10 ms | 10 ms | 10 ms | 10 ms |
@@ -132,3 +134,7 @@ Reindicizzazione completa a 50M token, solo testo: circa 1–2 ore. Con gli hidd
 | Intervallo al 95% su una recall | ±15 punti con 40 domande; ±9 con 120 |
 | Split per documento | 80/10/10 train/dev/test |
 | Budget di recall | 1K, 2K, 4K token; multi-hop a 4K; figure a 3 pagine |
+
+## 8. Misure sul dev (2026-11-26, non numeri dei gate)
+
+Recall con il sistema Head + prior di documento + BM25 a blocchi (RRF), tutto il corpus dev da 5,44M token: **90,6% @2K, 96,5% @12K** (dev `p2r1`, 1.115 domande); RAG ibrido + reranker, il concorrente più forte: 80,4% e 95,7%. Latenza end-to-end del nostro sistema su GPU a priorità alta: **131 ms p50 / 180 ms p95** senza routing, circa 35 ms con routing top-5. Tutte le prove, i perché e le avvertenze (domande sintetiche, taratura sul dev, `test` intatto) sono in [06-prove-e-risultati.md](06-prove-e-risultati.md).

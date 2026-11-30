@@ -144,6 +144,21 @@ File: `data/synth/<run>.jsonl`.
 
 Per le domande a due hop, `hop2` contiene `{"question_part": "...", "answer_char_spans": [[...]], "doc_id": "..."}`.
 
+### Campi aggiunti dal generatore con Strata (prompt `p2`)
+
+Il generatore locale scrive anche: `answer_text` (la citazione letterale, cercata alla lettera nel testo estratto), `header_text` (per `tabella`: le righe di intestazione, `null` per `puntuale`; i loro caratteri precedono lo span), `lingua` (`it`/`en`), `finestra` (offset in caratteri della finestra di ~3K token da cui è nata) e `pagine` (prima e ultima pagina della finestra, da 0).
+
+### Dev set congelato `dev-p2r1.v1` (2026-11-25)
+
+File: `data/synth/dev-p2r1-2026-11-24/dev-p2r1.v1.jsonl` con `dev-p2r1.v1.manifest.json` (SHA-256, conteggi). **1.115 domande** (848 `puntuale`, 267 `tabella`; 488 italiano, 627 inglese) su 51 documenti `dev`. Non si modifica: una correzione produce `v2`.
+
+Provenienza: le 1.501 domande di `dev-p2` sono passate da un workflow di riparazione con agenti GPT (triage, riscrittura, verifica, giudizio in cieco; moduli `ar.data.riparazione*`, script `scripts/revisione_gpt*.py`) e da un secondo passo di Sol in cieco con una griglia (intestazione, ambito, autonomia). Si scarta una domanda se Sol giudica l'intestazione `no`/`parziale` o la risposta non `si` (181 scarti nel secondo passo, 203 in Fase 2; i 10 controlli negativi sono tutti respinti). Il testo estratto e il file originale non sono toccati. Campi in più rispetto a `p2`:
+
+- `riparazione`: `{versione, tipi, domanda_originale, header_originale, span_header_originale, giudice}`. `tipi` è vuoto se la domanda è invariata (919 su 1.115); altrimenti elenca le riparazioni fatte (riscrittura della domanda, nuova intestazione) e conserva l'originale. `giudice` ha `corretta`, `autonoma`, `scelta` (originale o riparata) e il motivo.
+- `secondo_passo`: `{gravita, difetti, nota}` dal secondo giudizio di Sol. `gravita` di Sol è **severa sull'autonomia** (marca `grave` quando la domanda da sola non nomina il titolo completo o l'ambito): non si usa per filtrare, si tiene come segnale di difficoltà per le analisi (circa 600 domande tenute portano `grave`).
+
+Qualità misurata (limiti): audit cieco di sottoagenti Claude (non indipendenti da chi ha scritto i prompt, campioni piccoli). Prima del secondo passo: 8 domande gravi su 134 (6,0%, IC 95% 3,1–11,3%). Dopo il filtro, su 100 domande tenute: 1 grave (1,0%, IC 0,2–5,4%), cioè **circa 11 su 1.115** (intervallo largo). Non c'è verità di terreno umana: il controllo manuale resta aperto.
+
 ## Split per documento
 
 - `data/splits/documents.csv`: `doc_id,split`, con 80/10/10 tra `train`, `dev` e `test`, stratificato per tipo di documento e lingua.

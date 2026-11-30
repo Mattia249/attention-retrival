@@ -31,6 +31,12 @@ from pathlib import Path
 PROMPT_VERSION = (
     "p2"  # p2: righe di tabella con etichetta+colonna nella domanda, intestazione negli span
 )
+# p3: correzioni lato generatore dai difetti della riparazione (piano-workflow-gpt.md §4 Fase 4):
+# contesto (titolo, sezione, intestazioni correnti) nel prompt, ambito/edizione nella domanda,
+# intestazione = righe iniziali della tabella (regola T6), filtri letterali. ``PROMPT_VERSION``
+# resta quello di default: p3 si sceglie con ``genera(prompt_version="p3")``.
+PROMPT_VERSIONI = ("p2", "p3")
+MAX_DOMANDA_P3 = 400  # ambito ed edizione allungano la domanda
 PAGE_MARKER_RE = re.compile(r"^\[\[pagina (\d+)\]\]$", re.MULTILINE)
 CARATTERI_PER_TOKEN = (
     3.0  # prudente: tabelle e numeri costano più dei 3,5-4 dell'inglese discorsivo
@@ -229,16 +235,99 @@ _ISTRUZIONI = {
 }
 
 
-def messaggi_generazione(meta: dict, brano: str, lingua: str, n: int) -> list[dict]:
-    lingua = lingua if lingua in _ISTRUZIONI else "en"
-    sistema = _ISTRUZIONI[lingua].format(n=n, minc=MIN_CITAZIONE, maxc=MAX_CITAZIONE)
+_ISTRUZIONI_P3 = {
+    "it": (
+        "Sei un annotatore che prepara domande di ricerca su documenti aziendali. Ti do un brano "
+        "estratto da un documento, i suoi dati e, se disponibili, i titoli della sezione in cui "
+        "si trova. Scrivi {n} domande DIVERSE a cui il brano risponde, in italiano.\n"
+        "Regole:\n"
+        "1. Ogni domanda deve reggersi da sola in un archivio con migliaia di documenti, anche di "
+        "altre societa' e di altri anni. Nomina SEMPRE l'emittente o il documento (nome completo "
+        "come nei dati), l'edizione o l'anno e, quando il brano o i titoli lo mostrano, l'AMBITO dei "
+        "dati: bilancio consolidato o bilancio d'esercizio/separato, paese, segmento, controllata o "
+        'linea di business. Vietato dire "il testo", "questo documento", "la pagina", "il '
+        'passaggio", "nella tabella", "nel bilancio", "secondo la tabella tecnica" senza nominare '
+        "il documento a cui ti riferisci.\n"
+        "2. La risposta e' una CITAZIONE LETTERALE del brano: copia i caratteri esattamente, una "
+        "frase intera o una riga di tabella, da {minc} a {maxc} caratteri. Non riassumere, non "
+        "correggere, non unire pezzi lontani. Mai un frammento di grafico o di elenco di numeri di "
+        "cui il brano non dice a quale grandezza appartengono.\n"
+        "3. Non ricopiare nella domanda piu' di 5 parole di fila dalla risposta.\n"
+        "4. Preferisci fatti precisi: numeri, date, condizioni, nomi, valori di tabella. Se nel "
+        "brano ci sono tabelle, almeno una domanda deve avere come risposta una riga di tabella.\n"
+        "5. Se la risposta e' una riga di tabella, la domanda deve nominare l'etichetta di quella "
+        "riga, la colonna richiesta (anno, periodo o categoria) e, se si vede, l'unita' di misura; "
+        "la citazione deve contenere l'etichetta della riga.\n"
+        "6. Scrivi i nomi propri (societa', persone, prodotti, luoghi) ESATTAMENTE come compaiono "
+        "nel brano, nei titoli o nei dati: non inventarli, non correggerli, non tradurli.\n"
+        "7. Non fare domande su indice, sommario, numeri di pagina o rimandi a pagine.\n"
+        "8. Rispondi SOLO con un oggetto JSON: "
+        '{{"domande": [{{"domanda": "...", "citazione": "..."}}]}}'
+    ),
+    "en": (
+        "You are an annotator preparing search questions over corporate documents. I give you a "
+        "passage taken from a document, its details and, when available, the titles of the section "
+        "it belongs to. Write {n} DIFFERENT questions that the passage answers, in English.\n"
+        "Rules:\n"
+        "1. Each question must stand on its own in an archive of thousands of documents, including "
+        "other companies and other years. ALWAYS name the issuer or document (full name as in the "
+        "details), the edition or year and, when the passage or the titles show it, the SCOPE of the "
+        "data: consolidated or standalone/separate financial statements, country, segment, "
+        'subsidiary or business line. Never say "the text", "this document", "the page", "the '
+        'passage", "in the table", "in the financial statements" or "according to the technical '
+        'table" without naming the document you refer to.\n'
+        "2. The answer is a VERBATIM QUOTE from the passage: copy the characters exactly, a whole "
+        "sentence or one table row, {minc} to {maxc} characters long. Do not summarise, correct or "
+        "join distant pieces. Never a fragment of a chart or a list of numbers whose quantity the "
+        "passage does not state.\n"
+        "3. Do not copy more than 5 consecutive words of the answer into the question.\n"
+        "4. Prefer precise facts: numbers, dates, conditions, names, table values. If the passage "
+        "has tables, at least one question must have a table row as its answer.\n"
+        "5. If the answer is a table row, the question must name that row's label, the column asked "
+        "for (year, period or category) and, when visible, the unit; the quote must contain the row "
+        "label.\n"
+        "6. Write proper names (companies, people, products, places) EXACTLY as they appear in the "
+        "passage, the titles or the details: do not invent, correct or translate them.\n"
+        "7. Do not ask about the index, table of contents, page numbers or page references.\n"
+        "8. Reply with ONLY a JSON object: "
+        '{{"questions": [{{"question": "...", "quote": "..."}}]}}'
+    ),
+}
+
+
+def messaggi_generazione(
+    meta: dict,
+    brano: str,
+    lingua: str,
+    n: int,
+    *,
+    versione: str = "p2",
+    contesto: Iterable[str] = (),
+    ambito: Iterable[str] = (),
+) -> list[dict]:
+    """Messaggi per il generatore. ``p2`` è il prompt originale, invariato; ``p3`` aggiunge le regole
+    di autonomia e di ambito, i titoli di sezione (``contesto``) e gli indizi di perimetro (``ambito``)."""
+    if versione not in PROMPT_VERSIONI:
+        raise ValueError(f"versione del prompt sconosciuta: {versione!r}")
+    istruzioni = _ISTRUZIONI_P3 if versione == "p3" else _ISTRUZIONI
+    lingua = lingua if lingua in istruzioni else "en"
+    sistema = istruzioni[lingua].format(n=n, minc=MIN_CITAZIONE, maxc=MAX_CITAZIONE)
     dati = (
         f"Emittente / issuer: {meta.get('emittente', '?')}\n"
         f"Titolo / title: {meta.get('titolo', '?')}\n"
         f"Anno / year: {meta.get('anno', '?')}\n"
-        f"Tipo / type: {meta.get('tipo', '?')}\n\n"
-        f"--- BRANO / PASSAGE ---\n{brano}\n--- FINE / END ---"
+        f"Tipo / type: {meta.get('tipo', '?')}\n"
     )
+    if versione == "p3":
+        contesto, ambito = list(contesto), list(ambito)
+        if contesto:
+            dati += (
+                "Sezione e intestazioni di pagina / section and running headers (solo contesto, "
+                "la citazione va presa dal brano): " + " | ".join(contesto) + "\n"
+            )
+        if ambito:
+            dati += "Ambito rilevato / scope cues: " + ", ".join(ambito) + "\n"
+    dati += f"\n--- BRANO / PASSAGE ---\n{brano}\n--- FINE / END ---"
     return [{"role": "system", "content": sistema}, {"role": "user", "content": dati}]
 
 
@@ -497,6 +586,436 @@ def intestazione_della_risposta(
 
 
 # ----------------------------------------------------------------------------------
+# p3: contesto della finestra, intestazione di tabella e filtri letterali
+#
+# Niente LLM qui: ogni controllo è un confronto di caratteri verificabile. Il codice di
+# ``riparazione.py`` (candidati di intestazione, euristica di T6, D1 nomi alterati, D3 indice)
+# si riusa, non si riscrive; ``riparazione`` si importa solo qui dentro (``_rip``) così p2 e il
+# resto del modulo non dipendono da quel file.
+# ----------------------------------------------------------------------------------
+
+
+def _rip():
+    from ar.data import riparazione
+
+    return riparazione
+
+
+def _spazi(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def contesto_finestra(d: DocumentoSintesi, fin: Finestra, massimo: int = 6) -> list[str]:
+    """Titoli che precedono la finestra: heading e intestazioni correnti (testata di pagina) del documento.
+
+    Sono le stesse fonti dei titoli candidati della riparazione (``candidati_titoli``), senza le righe
+    iniziali di pagina, che sono rumore. Senza ``cartella`` (o senza blocchi) la lista è vuota.
+    """
+    ctx = d.contesto()
+    if ctx is None:
+        return []
+    grezzi = [d.testo[h.start : h.end] for h in ctx.struttura.heading_prima(fin.start, 3)]
+    grezzi += ctx.correnti_vicine(fin.start, 4)
+    out: list[str] = []
+    viste: set[str] = set()
+    for g in grezzi:
+        t = _spazi(g)[:110]
+        k = t.lower()
+        if len(t) >= 3 and not t.isdigit() and "[[pagina" not in t and k not in viste:
+            viste.add(k)
+            out.append(t)
+    return out[:massimo]
+
+
+_CONSOLIDATO = re.compile(r"\bconsolidat\w*|\bconsolidated\b", re.IGNORECASE)
+_SEPARATO = re.compile(
+    r"bilancio (?:separato|d['’]esercizio|individuale)|\bseparate financial statements\b|"
+    r"\bstand-?alone\b|\bindividual financial statements\b|\bparent company financial statements\b",
+    re.IGNORECASE,
+)
+_RADICE_CONSOLIDATO = re.compile(r"consolidat", re.IGNORECASE)
+_RADICE_SEPARATO = re.compile(
+    r"separat|d['’]esercizio|individual|stand-?alone|parent company|capogruppo", re.IGNORECASE
+)
+_MESE_ANNO = re.compile(
+    r"\b(?:gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|"
+    r"dicembre|january|february|march|april|may|june|july|august|september|october|november|"
+    r"december)\s+(?:19|20)\d{2}\b",
+    re.IGNORECASE,
+)
+
+
+def rileva_ambito(testi: Iterable[str]) -> list[str]:
+    """Indizi di perimetro presenti nei testi: ``consolidato``, ``separato``, e le edizioni "mese anno"."""
+    t = "\n".join(testi)
+    out = []
+    if _CONSOLIDATO.search(t):
+        out.append("consolidato / consolidated")
+    if _SEPARATO.search(t):
+        out.append("separato / standalone")
+    out += [f"edizione / edition: {m.group(0)}" for m in _MESE_ANNO.finditer(t)][:2]
+    return out
+
+
+def manca_ambito(domanda: str, contesto: Iterable[str], meta: dict | None = None) -> bool:
+    """Il perimetro compare nei titoli (non nel corpo del brano) ma non nella domanda.
+
+    Solo se i titoli indicano UN perimetro (consolidato oppure separato, non entrambi): con entrambi non si
+    sa quale valga e la decisione resta al generatore.
+    """
+    t = "\n".join([*contesto, str((meta or {}).get("titolo") or "")])
+    cons, sep = bool(_CONSOLIDATO.search(t)), bool(_SEPARATO.search(t))
+    if cons == sep:
+        return False
+    radice = _RADICE_CONSOLIDATO if cons else _RADICE_SEPARATO
+    return not radice.search(domanda)
+
+
+# --- indice, sommario, numeri di pagina
+
+_PAGINA_DOMANDA = re.compile(
+    r"\b(?:a|in|su|di) che pagina\b|\bquale pagina\b|\bnumero di pagina\b|\bpagina\s+\d+|"
+    r"\bwhich page\b|\bwhat page\b|\bpage number\b|\bon page\s+\d+|\bpage\s+\d+\b|"
+    r"\btable of contents\b|\bsommario\b|\bindice (?:generale|dei contenuti|analitico)\b",
+    re.IGNORECASE,
+)
+_PUNTINI_PAGINA = re.compile(r"(?:\.\s?){3,}\s*\d{1,4}\s*$")
+_FINE_PAGINA = re.compile(r"^\D{8,}?\s\d{1,3}\s*$")
+_PAROLA_INDICE = re.compile(r"\b(?:indice|sommario|contents|table of contents)\b", re.IGNORECASE)
+
+
+def domanda_di_indice(domanda: str) -> bool:
+    """La domanda chiede una pagina, il sommario o l'indice dei contenuti."""
+    return bool(_PAGINA_DOMANDA.search(domanda))
+
+
+def finestra_di_indice(brano: str) -> bool:
+    """Il brano è un indice/sommario: molte righe "titolo ... numero di pagina" con numeri crescenti.
+
+    Righe valide: titolo numerato come "1.2 Titolo 15" (``RIGA_INDICE`` della riparazione), puntini di
+    guida o testo seguito da un solo numero corto. Servono >= 8 righe così, >= 50% delle righe non vuote
+    (30% con la parola "indice"/"contents" in apertura) e numeri non decrescenti nell'80% delle coppie:
+    una tabella a una colonna di cifre ha righe simili ma numeri che non crescono.
+    """
+    riga_indice = _rip().RIGA_INDICE
+    righe = [
+        r.strip() for r in brano.splitlines() if r.strip() and not PAGE_MARKER_RE.match(r.strip())
+    ]
+    if len(righe) < 8:
+        return False
+    numeri = []
+    for r in righe:
+        if riga_indice.match(r) or _PUNTINI_PAGINA.search(r) or _FINE_PAGINA.match(r):
+            m = re.search(r"(\d{1,4})\s*$", r)
+            if m:
+                numeri.append(int(m.group(1)))
+    if len(numeri) < 8:
+        return False
+    soglia = 0.3 if _PAROLA_INDICE.search(brano[:500]) else 0.5
+    if len(numeri) / len(righe) < soglia:
+        return False
+    coppie = list(zip(numeri, numeri[1:], strict=False))
+    return sum(b >= a for a, b in coppie) / len(coppie) >= 0.8
+
+
+# --- nomi propri che nel brano non ci sono
+
+
+_MESI = frozenset(
+    {
+        "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto",
+        "settembre", "ottobre", "novembre", "dicembre", "january", "february", "march", "april",
+        "may", "june", "july", "august", "september", "october", "november", "december",
+    }
+)  # fmt: skip
+
+
+def nomi_non_nel_brano(
+    domanda: str, brano: str, contesto: Iterable[str] = (), meta: dict | None = None
+) -> list[str]:
+    """Parole con iniziale maiuscola della domanda assenti alla lettera dal brano, dai titoli e dai dati.
+
+    Usa ``riparazione.d1_nomi_assenti`` (la stessa regola della riparazione: prima parola esclusa,
+    >= 4 lettere, possessivo tolto), ma con il vocabolario della sola finestra + titoli + metadati, non
+    dell'intero documento: il nome deve stare dove il generatore l'ha letto.
+    """
+    r = _rip()
+    parole: dict[str, str] = {}
+    pezzi = [brano, *contesto]
+    for w in re.findall(r"[\wÀ-ÿ’'-]+", "\n".join(pezzi)):
+        for forma in (
+            w,
+            *re.split(r"['’-]", w),
+        ):  # dell'Assemblea -> Assemblea, Emilia-Romagna -> Emilia
+            if forma:
+                parole.setdefault(r.norm(forma), forma)
+    dati = " ".join(str((meta or {}).get(k) or "") for k in ("emittente", "titolo", "anno", "tipo"))
+    return [
+        x["parola"]
+        for x in r.d1_nomi_assenti(domanda, parole, dati)
+        if r.norm(x["parola"]) not in _MESI  # "July" per "Jul 2025": non è un nome alterato
+    ]
+
+
+# --- frasi che non reggono da sole (italiano e inglese)
+
+_SOSTANTIVI_IT = (
+    r"(?:bilancio|tabella|testo|documento|relazione|rapporto|report|prospetto|grafico|figura|sezione|"
+    r"paragrafo|capitolo|nota|allegato|scheda|manuale|presentazione|brano|passo)"
+)
+_DEITTICO_IT = re.compile(
+    r"\b(?:nel|nella|nei|nelle|dal|dalla|dai|dalle|secondo|in base a(?:l|lla|i|lle)?|come da|"
+    r"stando a(?:l|lla)?)\s+(?:(?:il|lo|la|l['’])\s*)?" + _SOSTANTIVI_IT + r"\b",
+    re.IGNORECASE,
+)
+_SOSTANTIVI_EN = (
+    r"(?:table|text|document|report|annual report|financial statements|statements?|passage|section|"
+    r"chart|figure|presentation|manual|paper|note|appendix|schedule)"
+)
+_DEITTICO_EN = re.compile(
+    r"\b(?:in|from|according to|as per|based on|as shown in|as stated in|per)\s+(?:the|this)\s+"
+    + _SOSTANTIVI_EN
+    + r"\b",
+    re.IGNORECASE,
+)
+_PREP_QUALIFICA = re.compile(
+    r"^(?:di|del|dello|della|dei|degli|delle|dell['’]|of|for|by|from)\b", re.I
+)
+
+
+def _qualificata(coda: str) -> bool:
+    """Dopo la frase, fino a fine clausola, c'è un nome, un anno, una data o una specifica."""
+    coda = coda.strip()
+    if _PREP_QUALIFICA.match(coda):
+        return True
+    clausola = re.split(r"[,;:?!]", coda, maxsplit=1)[0]
+    parole = re.findall(r"[^\s,;:?!.]+", clausola)
+    return any(re.search(r"\d", p) or p[:1].isupper() or p[:1] in "\"'«“‘" for p in parole)
+
+
+_EMITTENTE_GENERICO = frozenset(
+    {"banca", "gruppo", "group", "holding", "societa", "società", "company", "bank", "corporation"}
+)
+
+
+def _emittente_nella_domanda(domanda: str, meta: dict | None) -> bool:
+    """Una parola significativa (>= 5 lettere, non generica) dell'emittente compare nella domanda."""
+    d = domanda.lower()
+    for w in re.findall(r"[\wÀ-ÿ]{5,}", str((meta or {}).get("emittente") or "").lower()):
+        if w not in _EMITTENTE_GENERICO and w in d:
+            return True
+    return False
+
+
+def deittico_non_autonomo(domanda: str, meta: dict | None = None) -> str | None:
+    """Frase che rimanda al passaggio senza nominare il documento ("nella tabella", "nel bilancio"...).
+
+    ``None`` se non ce ne sono. Il documento si considera nominato se: il sostantivo ha l'iniziale
+    maiuscola ("la Relazione", "the Annual Report"); subito dopo c'è una preposizione ("nel bilancio di
+    Alfa") o, fino a fine clausola, una parola maiuscola, una cifra o delle virgolette ("nella tabella EU
+    REM3", "in the report 2023"); oppure la domanda contiene l'emittente dei metadati (``meta``). Le
+    frasi già escluse da ``_DIPENDENTE`` e dai RIMANDI della riparazione restano un motivo a parte
+    (``dipende_dal_passaggio``).
+    """
+    for rx in (_DEITTICO_IT, _DEITTICO_EN):
+        for m in rx.finditer(domanda):
+            if m.group(0).split()[-1][:1].isupper() or _qualificata(domanda[m.end() :]):
+                continue
+            if _emittente_nella_domanda(domanda, meta):
+                continue
+            return m.group(0).lower()
+    return None
+
+
+def rimando_al_passaggio(domanda: str) -> bool:
+    """``_DIPENDENTE`` più i RIMANDI della riparazione ("secondo il passo", "in the excerpt"...)."""
+    from ar.data.riparazione_fasi import RIMANDI
+
+    return bool(_DIPENDENTE.search(domanda) or RIMANDI.search(domanda.lower()))
+
+
+# --- frammenti
+
+
+def e_frammento(risposta: str, tipo: str) -> bool:
+    """Risposta senza parole a sufficienza per dire di cosa parla: resti di grafico o solo cifre.
+
+    Puntuale: servono >= 3 parole alfabetiche e lettere >= 35% dei caratteri non spazio. Riga di tabella:
+    almeno 3 lettere (l'etichetta della riga).
+    """
+    parole = re.findall(r"[^\W\d_]{2,}", risposta)
+    lettere = sum(c.isalpha() for c in risposta)
+    if tipo == "tabella":
+        return lettere < 3
+    non_spazi = len(re.sub(r"\s", "", risposta)) or 1
+    return len(parole) < 3 or lettere / non_spazi < 0.35
+
+
+# --- intestazione di colonna: stessa regola della riparazione (T6, parte deterministica)
+
+_PERIODO = re.compile(
+    r"(?<![\d.,])(?:19|20)\d{2}(?![\d,.]\d)|\bfy\s?'?\d{2}\b|\b[1-4]?[hq][1-4]?\s?'?\d{2}\b|"
+    r"\b(?:gen|feb|mar|apr|mag|giu|lug|ago|set|ott|nov|dic|jan|may|jun|jul|aug|sep|oct|dec)[a-z]*"
+    r"\.?\s+'?\d{2,4}\b|\b\d{1,2}[/.]\d{1,2}[/.](?:\d{2}|\d{4})\b|"
+    r"\b(?:anno|year|esercizio|periodo|period|trimestre|quarter|semestre|half|ytd)\b",
+    re.IGNORECASE,
+)
+_UNITA = re.compile(
+    r"[€$£%]|\b(?:eur|euro|usd|mln|mld|milion\w*|migliai\w*|miliard\w*|million\w*|thousand\w*|"
+    r"billion\w*|bn|bps|basis points|punti|percent\w*|per cento|k€|€m|m€)\b|'000|\b000s\b",
+    re.IGNORECASE,
+)
+_DIDASCALIA = re.compile(r"^\s*(?:tabella|table|figura|figure|prospetto|grafico|chart)\b", re.I)
+_NUMERO_CELLA = re.compile(r"^[\(\-−–+]?\d[\d.,]*\)?%?\*?$")
+
+
+_DATA_NUMERICA = re.compile(r"\b\d{1,2}[./-]\d{1,2}[./-](?:\d{2}|\d{4})\b")
+
+
+def _riga_sopra_di_intestazione(t: str) -> bool:
+    """Riga sopra il riquadro della tabella che fa da intestazione: breve, con anno/periodo o unità.
+
+    Non una frase (niente punto, due punti o punto e virgola finali, <= 10 parole) e non una riga di dati.
+    """
+    t = t.strip()
+    if not t or len(t) > 100 or len(t.split()) > 10 or t.endswith((".", ":", ";")):
+        return False
+    if _rip().riga_di_dati(_DATA_NUMERICA.sub("D", t)):
+        return False
+    return bool(_PERIODO.search(t) or _UNITA.search(t))
+
+
+def intestazione_di_tabella_p3(
+    d: DocumentoSintesi, span: tuple[int, int]
+) -> tuple[int, int] | None:
+    """Righe d'intestazione sopra la riga di risposta, con il codice della riparazione (parte di T6 in codice).
+
+    ``tabella_della_riga`` -> ``candidati_intestazione`` (3 righe sopra la tabella + prime <= 4 della
+    tabella) -> ``euristica_intestazione`` (righe della tabella fino alla prima riga di dati) ->
+    ``span_da_candidati`` (righe consecutive e contigue, un solo intervallo). Tre precisazioni locali:
+
+    - se la riga di risposta segue solo righe d'intestazione, ha anni o date e nessun altro numero, è essa
+      stessa un'intestazione: ``None``;
+    - le date numeriche ("31.12.2023") non contano come dati nell'euristica (``riga_di_dati`` le prende
+      per numeri e spezzerebbe l'intestazione);
+    - le righe immediatamente sopra il riquadro che sembrano intestazione (``_riga_sopra_di_intestazione``:
+      anno/periodo o unità, niente frasi) si premettono: sono i candidati "sopra" di T6, scelti con una
+      regola letterale invece che con un LLM.
+
+    ``None`` se la tabella non si ricostruisce dai blocchi o non resta nessuna riga d'intestazione sopra
+    la risposta: il filtro scarta la riga (intestazione assente).
+    """
+    ctx = d.contesto()
+    if ctx is None:
+        return None
+    r = _rip()
+    trovata = ctx.struttura.tabella_della_riga(span[0])
+    if trovata is None:
+        return None
+    righe, idx = trovata
+    cand = r.candidati_intestazione(d.testo, righe, idx)
+    mascherati = [{**c, "testo": _DATA_NUMERICA.sub("D", c["testo"])} for c in cand]
+    ids = r.euristica_intestazione(mascherati)
+    riga_risposta = d.testo[righe[idx].start : righe[idx].end]
+    if (
+        idx == len(ids)
+        and _PERIODO.search(riga_risposta)
+        and not any(
+            _NUMERO_CELLA.match(t) and not r.ANNO.match(t)
+            for t in _DATA_NUMERICA.sub("D", riga_risposta).split()
+        )
+    ):
+        return None  # la risposta è essa stessa una riga d'intestazione (parole e anni/date, niente dati)
+    catena: list[int] = []
+    for c in reversed([c for c in cand if c["origine"] == "sopra"]):
+        if not _riga_sopra_di_intestazione(c["testo"]):
+            break
+        catena.insert(0, c["id"])
+    if catena and not ids:  # la catena deve toccare la prima riga della tabella
+        ultima = next(c for c in cand if c["id"] == catena[-1])
+        if d.testo[ultima["end"] : righe[0].start].strip():
+            catena = []
+    tutti = [*catena, *ids]
+    ris = r.span_da_candidati(cand, tutti) if tutti else None
+    if ris is None and catena:  # catena e righe della tabella non contigue: solo la tabella
+        ris = r.span_da_candidati(cand, ids) if ids else None
+    if ris is None or ris[1] > span[0]:
+        return None
+    return ris[0], ris[1]
+
+
+def valuta_intestazione(header_text: str | None, risposta: str) -> list[str]:
+    """Motivi per cui l'intestazione non basta a leggere la riga di risposta (lista vuota se va bene).
+
+    - ``intestazione_assente``: nessuna riga d'intestazione;
+    - ``intestazione_dati``: una riga dell'intestazione è una riga di dati (regola ``riga_di_dati``);
+    - ``intestazione_didascalia``: una sola riga che è una didascalia ("Tabella 3 - ...", "Figure 2");
+    - ``intestazione_senza_periodo_ne_unita``: la riga ha >= 2 celle numeriche e l'intestazione non ha
+      nessun anno/periodo ("2023", "Dec 23", "FY24", "1H25") né unità ("%", "€", "migliaia", "million");
+    - ``intestazione_colonne_insufficienti``: le celle numeriche della riga sono più delle etichette
+      (parole di >= 2 lettere e anni) dell'intestazione: non può nominare ogni colonna.
+    """
+    if not header_text or not header_text.strip():
+        return ["intestazione_assente"]
+    r = _rip()
+    righe = [x for x in header_text.splitlines() if x.strip()]
+    motivi = []
+    if any(r.riga_di_dati(_DATA_NUMERICA.sub("D", x)) for x in righe):
+        motivi.append("intestazione_dati")
+    if len(righe) == 1 and _DIDASCALIA.match(righe[0]):
+        motivi.append("intestazione_didascalia")
+    n_num = sum(1 for t in risposta.split() if _NUMERO_CELLA.match(t))
+    if n_num >= 2:
+        if not _PERIODO.search(header_text) and not _UNITA.search(header_text):
+            motivi.append("intestazione_senza_periodo_ne_unita")
+        senza_date = _DATA_NUMERICA.sub(" ", header_text)
+        etichette = len(_DATA_NUMERICA.findall(header_text)) + len(
+            re.findall(r"[^\W\d_]{2,}|(?<!\d)(?:19|20)\d{2}(?!\d)|[%€$£]", senza_date)
+        )
+        if n_num > etichette:
+            motivi.append("intestazione_colonne_insufficienti")
+    return motivi
+
+
+def motivi_di_scarto_p3(
+    domanda: str,
+    citazione: str,
+    lingua: str,
+    *,
+    brano: str,
+    contesto: Iterable[str] = (),
+    meta: dict | None = None,
+    tipo: str = "puntuale",
+    header_text: str | None = None,
+) -> list[str]:
+    """I motivi di p2 (lunghezze, rimandi, copia, lingua) più i filtri letterali di p3.
+
+    A differenza di p2 la domanda può arrivare a ``MAX_DOMANDA_P3`` caratteri (l'ambito la allunga).
+    """
+    contesto = list(contesto)
+    m = [x for x in motivi_di_scarto(domanda, citazione, lingua) if x != "lunghezza_domanda"]
+    if not MIN_DOMANDA <= len(domanda) <= MAX_DOMANDA_P3:
+        m.append("lunghezza_domanda")
+    if rimando_al_passaggio(domanda) and "dipende_dal_passaggio" not in m:
+        m.append("dipende_dal_passaggio")
+    if deittico_non_autonomo(domanda, meta):
+        m.append("deittico_non_autonomo")
+    if domanda_di_indice(domanda):
+        m.append("domanda_di_indice")
+    if _rip().d3_indice(citazione, header_text):
+        m.append("risposta_di_indice")
+    if e_frammento(citazione, tipo):
+        m.append("frammento")
+    if nomi_non_nel_brano(domanda, brano, contesto, meta):
+        m.append("nome_non_nel_brano")
+    if manca_ambito(domanda, contesto, meta):
+        m.append("manca_ambito")
+    if tipo == "tabella":
+        m += valuta_intestazione(header_text, citazione)
+    return m
+
+
+# ----------------------------------------------------------------------------------
 # client
 # ----------------------------------------------------------------------------------
 
@@ -590,6 +1109,26 @@ class DocumentoSintesi:
     righe_tabella: list[tuple[int, int]] = field(default_factory=list)
     intestazioni: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
     split: str = "dev"
+    cartella: Path | None = None  # data/extracted/<doc_id>: serve a p3 (heading, tabelle, testate)
+    _ctx: object = field(default=None, repr=False, compare=False)
+
+    def contesto(self):
+        """``riparazione.DocContesto`` del documento (testo, blocchi, testate correnti) o ``None``.
+
+        ``None`` senza ``cartella`` o senza ``text.txt``: p3 ripiega su metadati e intestazioni p2.
+        Il ``text.txt`` della cartella deve coincidere con ``testo`` (gli offset sono gli stessi).
+        """
+        if self._ctx is None:
+            c = self.cartella
+            if c is None or not (Path(c) / "text.txt").is_file():
+                self._ctx = False
+            else:
+                r = _rip()
+                ctx = r.DocContesto(self.doc_id, Path(c))
+                if not (Path(c) / "blocks.parquet").is_file():
+                    ctx._struttura = r.Struttura([], [], [])  # noqa: SLF001 (nessun blocco: niente heading)
+                self._ctx = ctx
+        return self._ctx or None
 
 
 def _leggi_jsonl(p: Path) -> list[dict]:
@@ -674,17 +1213,35 @@ def genera(
     scadenza: float | None = None,
     seed: int = 0,
     avanzamento: Callable[[dict], None] | None = None,
+    prompt_version: str = PROMPT_VERSION,
 ) -> dict:
     """Genera domande fino a ``obiettivo`` accettate, alla scadenza (epoch) o a finestre finite.
 
     Riprende da dove si era fermata: le finestre già tentate (``tentativi.jsonl``) si saltano e le
     domande già accettate contano. Un documento non supera ``max_per_documento`` domande.
+
+    ``prompt_version``: ``p2`` (default, comportamento originale) o ``p3`` (contesto di sezione nel
+    prompt, intestazione di tabella a più righe, filtri letterali; vedi ``motivi_di_scarto_p3``). Un
+    run si riprende solo con la stessa versione: usare un ``nome_run`` nuovo per p3.
     """
+    if prompt_version not in PROMPT_VERSIONI:
+        raise ValueError(
+            f"prompt_version sconosciuta: {prompt_version!r} (ammesse {PROMPT_VERSIONI})"
+        )
+    p3 = prompt_version == "p3"
     out_dir.mkdir(parents=True, exist_ok=True)
     f_dom = out_dir / f"{nome_run}.jsonl"
     f_try = out_dir / f"{nome_run}.tentativi.jsonl"
     accettate = _leggi_jsonl(f_dom)
-    tentate = {t["wid"] for t in _leggi_jsonl(f_try)}
+    precedenti = _leggi_jsonl(f_try)
+    versioni = {t.get("versione", "p2") for t in precedenti} | {
+        r.get("generator", {}).get("prompt_version", "p2") for r in accettate
+    }
+    if versioni - {prompt_version}:
+        raise ValueError(
+            f"il run {nome_run!r} ha già righe {sorted(versioni)}: per {prompt_version} serve un nome nuovo"
+        )
+    tentate = {t["wid"] for t in precedenti}
     per_doc: dict[str, int] = {}
     for r in accettate:
         per_doc[r["doc_id"]] = per_doc.get(r["doc_id"], 0) + 1
@@ -703,9 +1260,45 @@ def genera(
         if fin.wid in tentate or per_doc.get(d.doc_id, 0) >= tetto:
             continue
         brano = d.testo[fin.start : fin.end]
+        contesto: list[str] = []
+        if p3:
+            if finestra_di_indice(
+                brano
+            ):  # sommario: niente chiamata, la finestra conta come tentata
+                _accoda(
+                    f_try,
+                    {
+                        "wid": fin.wid,
+                        "doc_id": d.doc_id,
+                        "pagine": list(fin.pagine),
+                        "versione": prompt_version,
+                        "secondi": 0.0,  # stessi campi di una finestra normale (il riepilogo li somma)
+                        "prompt_token": None,
+                        "output_token": None,
+                        "finish": None,
+                        "grezzo": "",
+                        "proposte": 0,
+                        "accettate": 0,
+                        "scarti": ["finestra_di_indice"],
+                    },
+                )
+                tentate.add(fin.wid)
+                stat["scartate"]["finestra_di_indice"] = (
+                    stat["scartate"].get("finestra_di_indice", 0) + 1
+                )
+                continue
+            contesto = contesto_finestra(d, fin)
         try:
             ris = client.chat(
-                messaggi_generazione(d.meta, brano, d.lingua, domande_per_finestra),
+                messaggi_generazione(
+                    d.meta,
+                    brano,
+                    d.lingua,
+                    domande_per_finestra,
+                    versione=prompt_version,
+                    contesto=contesto,
+                    ambito=rileva_ambito([*contesto, brano]) if p3 else (),
+                ),
                 max_token=max_token,
                 temperatura=temperatura,
             )
@@ -721,6 +1314,7 @@ def genera(
             "wid": fin.wid,
             "doc_id": d.doc_id,
             "pagine": list(fin.pagine),
+            "versione": prompt_version,
             "secondi": ris["secondi"],
             "prompt_token": ris["prompt_token"],
             "output_token": ris["output_token"],
@@ -739,7 +1333,28 @@ def genera(
             riga["proposte"] += 1
             span = trova_citazione(d.testo, fin, citazione)
             motivi = [] if span else ["citazione_non_trovata"]
-            motivi += motivi_di_scarto(domanda, citazione, d.lingua)
+            tipo, testa = "puntuale", None
+            if span:
+                tipo = tipo_della_risposta(span, d.righe_tabella)
+                if tipo == "tabella":
+                    testa = (
+                        intestazione_di_tabella_p3(d, span)
+                        if p3 and d.contesto() is not None
+                        else intestazione_della_risposta(span, d.intestazioni)
+                    )
+            if p3:
+                motivi += motivi_di_scarto_p3(
+                    domanda,
+                    citazione,
+                    d.lingua,
+                    brano=brano,
+                    contesto=contesto,
+                    meta=d.meta,
+                    tipo=tipo,
+                    header_text=d.testo[testa[0] : testa[1]] if testa else None,
+                )
+            else:
+                motivi += motivi_di_scarto(domanda, citazione, d.lingua)
             if _chiave(domanda).lower() in visti:
                 motivi.append("duplicata")
             if motivi:
@@ -753,8 +1368,6 @@ def genera(
                 "sy-"
                 + hashlib.sha1(f"{nome_run}:{d.doc_id}:{span}:{domanda}".encode()).hexdigest()[:10]
             )
-            tipo = tipo_della_risposta(span, d.righe_tabella)
-            testa = intestazione_della_risposta(span, d.intestazioni) if tipo == "tabella" else None
             rec = {
                 "qid": qid,
                 "doc_id": d.doc_id,
@@ -770,8 +1383,9 @@ def genera(
                 "lingua": d.lingua,
                 "generator": {
                     "model": client.modello or "strata",
-                    "prompt_version": PROMPT_VERSION,
+                    "prompt_version": prompt_version,
                     "temperature": temperatura,
+                    **({"context_lines": contesto} if p3 else {}),
                 },
                 "finestra": [fin.start, fin.end],
                 "pagine": list(fin.pagine),

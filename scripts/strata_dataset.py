@@ -117,6 +117,7 @@ def carica_documenti(
                 righe_tabella=synth.righe_di_tabella(cart),
                 intestazioni=synth.intestazioni_di_tabella(cart),
                 split=split,
+                cartella=cart,
             )
         )
     if massimo:
@@ -391,6 +392,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--finestra-token", type=int, default=3000)
     ap.add_argument("--domande-per-finestra", type=int, default=3)
+    ap.add_argument(
+        "--prompt-version",
+        choices=synth.PROMPT_VERSIONI,
+        default=synth.PROMPT_VERSION,
+        help="p2 (default) o p3 (contesto di sezione, intestazione di tabella, filtri letterali); "
+        "con p3 usare un --run nuovo",
+    )
     ap.add_argument("--attesa-avvio-min", type=float, default=60.0)
     ap.add_argument("--strata-dir", default=str(STRATA))
     ap.add_argument("--config", default="strata-swift-iq3_s.json")
@@ -471,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
             a.run,
             obiettivo=a.obiettivo,
             domande_per_finestra=a.domande_per_finestra,
+            prompt_version=a.prompt_version,
             token_finestra=a.finestra_token,
             finestre_per_documento=a.finestre_per_documento,
             scadenza=scadenza_sintesi,

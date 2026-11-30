@@ -2,6 +2,15 @@
 
 Sono 7 fasi e 18 sprint, intesi come unità di lavoro ordinate e non come intervalli di tempo. **G1 e G3 sono punti di stop o prosecuzione**: se uno dei due fallisce, le fasi successive si ripianificano. Per questo M4–M6 sono descritte con meno dettaglio di M0–M3.
 
+## Ambito attuale: GPU prima, CPU dopo
+
+*Decisione del 2026-11-26.*
+
+- **Adesso**: si cerca il miglior risultato possibile **su GPU** (RTX 3090): recall, qualità del training, fusione con BM25, routing per documento. I budget di latenza di [05 §2](05-numeri-di-riferimento.md#2-latenza-singolo-hop-budget-p95) e il protocollo di [04](04-protocollo-di-valutazione.md#latenza) valgono per la GPU.
+- **Dopo**: l'inferenza su **CPU** è uno step ulteriore e non blocca nessun gate. Si riprende dopo il miglior risultato su GPU o dopo G4 (decide l'utente).
+- **Cosa comporterà la CPU** (misure esplorative in `runs/2026-11-26-latenza-query/REPORT.md`, non numeri dei gate): backbone in fp32 (il bf16 è ~7× più lento su CPU), selezione dei picchi vettorizzata (il loop attuale pesa ~40% della head), chiavi int8 e routing per documento, che su CPU conta molto più che su GPU. Ordine di grandezza misurato: una query costa ~0,35 s con i top-5 documenti medi e ~4,7 s senza routing sul corpus dev da 5,4M token.
+- La fonte di verità per le decisioni resta il piano condiviso: questa scelta va riportata anche lì.
+
 ## Sequenza degli sprint
 
 | Sprint | Fase | Obiettivo dello sprint | Esce con |

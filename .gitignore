@@ -26,3 +26,11 @@ resources/**/*.pt
 
 # Ambienti alternativi per singole verifiche (V10: transformers 4.x)
 envs/
+
+# File locali temporanei e binari compilati
+.agentflow/
+context.json
+context-minimal.json
+*.dll
+*.so
+*.obj

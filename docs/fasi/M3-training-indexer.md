@@ -8,6 +8,10 @@
 
 ---
 
+## Stato al 2026-11-26
+
+Primi training dell'indexer eseguiti su 19.656 domande `p3` generate da Luna: la head da 2,25M parametri dà 67,6% di recall @2K sul dev `p2r1`, 72,5% su documenti dev mai visti con lo stesso generatore (`Luna-dev`) e 93,1% su `train40` (**rettifica 2026-11-29:** 691/691 domande identiche a quelle di training `p3`, quindi accuracy di training, non prova di memorizzazione dei documenti). Con il prior BM25 di documento e l'RRF con BM25 a blocchi il sistema arriva a 90,6% @2K e 96,5% @12K. Run, perché e numeri in [06-prove-e-risultati.md](../06-prove-e-risultati.md#2-training-dellindexer).
+
 ## S9 · Dati ed etichette del teacher
 
 ### M3-S9-T1 · Generazione sintetica

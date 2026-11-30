@@ -14,6 +14,9 @@ Questa guida trasforma il piano in lavoro eseguibile: cosa costruire, in che ord
 | [03-roadmap-e-sprint.md](03-roadmap-e-sprint.md) | Sequenza degli sprint, dipendenze, percorso critico, gate | Pianificazione e revisione a fine sprint |
 | [04-protocollo-di-valutazione.md](04-protocollo-di-valutazione.md) | Metriche, regole di budget, bootstrap appaiato, margini, corpus annidati | Ogni confronto tra sistemi e ogni gate |
 | [05-numeri-di-riferimento.md](05-numeri-di-riferimento.md) | Parametri di default, budget di latenza, storage, soglie dei gate | Ogni volta che serve un numero |
+| [06-prove-e-risultati.md](06-prove-e-risultati.md) | Registro delle prove (dati, training, diagnosi, prior, baseline, tempi) con perché e numeri misurati | Prima di decidere il prossimo esperimento; per citare un risultato |
+| [07-glossario.md](07-glossario.md) | Glossario delle sigle e dei termini (RRF, NMS48, E1–E4, recall@2K, gate G1–G6…) | Quando una sigla non è chiara |
+| [08-dataset-v2.md](08-dataset-v2.md) | Specifica del dataset v2: basi documentali, domande senza nome, multi-hop, regole sui benchmark | Prima di generare o usare domande |
 | [fasi/M0-fondamenta.md](fasi/M0-fondamenta.md) | S1–S3: ambiente, verifiche tecniche, set di valutazione, baseline | — |
 | [fasi/M1-fattibilita-zero-shot.md](fasi/M1-fattibilita-zero-shot.md) | S4–S5: teacher, QRHead, tetto in-context, gate G1 | — |
 | [fasi/M2-prototipo-indice.md](fasi/M2-prototipo-indice.md) | S6–S8: ingestion, indice, stadi 1, 1.5 e 2, gate G2 | — |
@@ -26,7 +29,7 @@ Ordine di lettura consigliato per chi inizia: questo file, 03, 01, 02, poi la fa
 
 ## Risorse
 
-- Una RTX 3090 come macchina principale.
+- Una RTX 3090 come macchina principale. Il target di inferenza attuale è la GPU: l'inferenza su CPU è uno step successivo ([03 §Ambito attuale](03-roadmap-e-sprint.md#ambito-attuale-gpu-prima-cpu-dopo)).
 - RunPod (RTX 5090) solo per i training lunghi di M3, M5 e M6, se il budget cloud viene approvato (decisione aperta).
 
 Gli sprint sono unità di lavoro ordinate, non intervalli di tempo. Con più persone, M5 può procedere in parallelo a M4 dopo G3 (vedi [03-roadmap-e-sprint.md](03-roadmap-e-sprint.md)).

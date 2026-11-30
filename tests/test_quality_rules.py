@@ -50,8 +50,16 @@ def test_nessun_dato_del_set_di_valutazione_in_training():
     dati di training). Prima di allora salta in modo esplicito.
     """
     splits = ROOT / "data" / "splits" / "documents.csv"
-    train_dir = ROOT / "data" / "train"
-    if not splits.is_file() or not train_dir.is_dir():
+    from ar.train.data import percorsi_train_default
+
+    dati = ROOT / "data"
+    percorsi = list((dati / "train").rglob("*.jsonl"))
+    percorsi.extend(p for p in percorsi_train_default() if p.is_file())
+    for cartella in sorted((dati / "synth-v2").glob("train-p4t-luna-full-*")):
+        percorso = cartella / f"{cartella.name}.jsonl"
+        if percorso.is_file():
+            percorsi.append(percorso)
+    if not splits.is_file() or not percorsi:
         pytest.skip("set di valutazione e dati di training non ancora presenti (M0-S2-T3, M3-S9)")
 
     import csv
@@ -63,7 +71,7 @@ def test_nessun_dato_del_set_di_valutazione_in_training():
 
     eval_docs = {d for d, s in split_of.items() if s in {"dev", "test"}}
     train_docs: set[str] = set()
-    for path in train_dir.rglob("*.jsonl"):
+    for path in percorsi:
         for line in path.read_text("utf-8").splitlines():
             if not line.strip():
                 continue
@@ -74,6 +82,7 @@ def test_nessun_dato_del_set_di_valutazione_in_training():
                 train_docs.add(rec["doc_id"])
     in_comune = eval_docs & train_docs
     assert not in_comune, f"doc_id in comune tra train e valutazione: {in_comune}"
+    assert train_docs and train_docs <= {d for d, s in split_of.items() if s == "train"}
 
 
 def test_record_dei_run_contiene_le_info_richieste(tmp_path):
