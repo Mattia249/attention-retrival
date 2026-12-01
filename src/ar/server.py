@@ -12,6 +12,8 @@ Environment variables (used when launched directly via ``uvicorn ar.server:app``
   - ``AR_N_THREADS``: CPU threads for ONNX/AVX2 serving (default: ``8``)
   - ``AR_PRELOAD_RERANKER``: ``1`` to preload Stage-2 reranker at startup (default: ``0``)
   - ``AR_PRELOAD_RERANKER_DEVICE``: ``cpu`` | ``cuda`` | ``auto`` (default: ``cpu``)
+  - ``AR_PDF_PARSER``: ``auto`` | ``liteparse`` | ``pymupdf`` (default: ``auto``)
+  - ``AR_PDF_OCR``: ``1`` to enable LiteParse OCR for scanned PDFs (default: ``0``)
 """
 
 from __future__ import annotations
@@ -75,6 +77,19 @@ class QueryOptions(BaseModel):
         default=None, description="Optional whitelist of doc_ids to search within."
     )
     include_page_markers: bool = Field(default=False)
+    complete_units: bool = Field(
+        default=True,
+        description=(
+            "Expand returned spans to complete logical units (full tables, lists, code blocks, "
+            "paragraphs) instead of fixed token slices."
+        ),
+    )
+    max_unit_tokens: int | None = Field(
+        default=None,
+        ge=64,
+        le=16384,
+        description="Optional max tokens for a single expanded logical unit (e.g. giant table).",
+    )
 
 
 class QueryRequest(QueryOptions):
@@ -96,6 +111,7 @@ class PassageResponse(BaseModel):
     page_start: int | None = None
     page_end: int | None = None
     section_heading: str = ""
+    unit_types: list[str] = Field(default_factory=list)
 
 
 class QueryResponse(BaseModel):
@@ -143,6 +159,8 @@ def _build_engine_from_env() -> DocumentRetrievalEngine:
         n_threads=int(os.environ.get("AR_N_THREADS", "8")),
         preload_reranker=os.environ.get("AR_PRELOAD_RERANKER", "0").lower() in {"1", "true", "yes"},
         preload_reranker_device=os.environ.get("AR_PRELOAD_RERANKER_DEVICE", "cpu"),
+        pdf_parser=os.environ.get("AR_PDF_PARSER", "auto"),
+        pdf_ocr=os.environ.get("AR_PDF_OCR", "0").lower() in {"1", "true", "yes"},
     )
 
 
@@ -391,6 +409,8 @@ def create_app(
                 lam=req.lam,
                 doc_ids=req.doc_ids,
                 include_page_markers=req.include_page_markers,
+                complete_units=req.complete_units,
+                max_unit_tokens=req.max_unit_tokens,
             )
             return QueryResponse(**res.to_dict())
         except Exception as exc:
@@ -411,6 +431,8 @@ def create_app(
                 lam=req.lam,
                 doc_ids=req.doc_ids,
                 include_page_markers=req.include_page_markers,
+                complete_units=req.complete_units,
+                max_unit_tokens=req.max_unit_tokens,
             )
             return BatchQueryResponse(results=[QueryResponse(**r.to_dict()) for r in results])
         except Exception as exc:

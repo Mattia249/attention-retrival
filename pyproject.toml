@@ -15,6 +15,7 @@ dependencies = [
     "numpy>=1.26",
     "pyyaml>=6.0",
     "pyarrow>=15",
+    "liteparse>=2.21",
     "pymupdf>=1.24",
     "bm25s>=0.3",
     "onnxruntime>=1.20",

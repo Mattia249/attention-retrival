@@ -41,6 +41,17 @@ def main(argv: list[str] | None = None) -> int:
         choices=["cpu", "cuda", "auto"],
         help="Device when --preload-reranker is set (default: cpu)",
     )
+    p.add_argument(
+        "--pdf-parser",
+        default="auto",
+        choices=["auto", "liteparse", "pymupdf"],
+        help="PDF parser backend (default: auto -> LiteParse with PyMuPDF fallback)",
+    )
+    p.add_argument(
+        "--pdf-ocr",
+        action="store_true",
+        help="Enable LiteParse OCR for scanned PDFs",
+    )
     args = p.parse_args(argv)
 
     os.environ["AR_KB_DIR"] = str(args.kb.resolve())
@@ -48,6 +59,8 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["AR_N_THREADS"] = str(args.n_threads)
     os.environ["AR_PRELOAD_RERANKER"] = "1" if args.preload_reranker else "0"
     os.environ["AR_PRELOAD_RERANKER_DEVICE"] = str(args.preload_reranker_device)
+    os.environ["AR_PDF_PARSER"] = str(args.pdf_parser)
+    os.environ["AR_PDF_OCR"] = "1" if args.pdf_ocr else "0"
     if args.colbert_dir is not None:
         os.environ["AR_COLBERT_DIR"] = str(args.colbert_dir.resolve())
     if args.reranker_dir is not None:
@@ -66,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
         n_threads=args.n_threads,
         preload_reranker=args.preload_reranker,
         preload_reranker_device=args.preload_reranker_device,
+        pdf_parser=args.pdf_parser,
+        pdf_ocr=args.pdf_ocr,
     )
     app = create_app(engine, manage_lifecycle=True)
     print(f"\nAttention-Retrieval API starting at http://{args.host}:{args.port}")

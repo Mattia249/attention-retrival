@@ -45,6 +45,8 @@ def _print_result(res: QueryResult, *, max_preview: int = 800) -> None:
             loc += f" | {pg}"
         if p.section_heading:
             loc += f" | section: {p.section_heading}"
+        if p.unit_types:
+            loc += f" | units: {','.join(p.unit_types)}"
         print(f"[{p.rank}] {loc} | {p.n_tokens} tok")
         txt = p.text if (max_preview <= 0 or len(p.text) <= max_preview) else (p.text[:max_preview] + "...")
         print(txt)
@@ -73,6 +75,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--colbert-dir", type=Path, default=None)
     p.add_argument("--reranker-dir", type=Path, default=None)
     p.add_argument("--full-text", action="store_true", help="Do not truncate passage display")
+    p.add_argument(
+        "--raw-spans",
+        action="store_true",
+        help="Return raw token windows instead of expanding to complete logical units",
+    )
+    p.add_argument(
+        "--max-unit-tokens",
+        type=int,
+        default=None,
+        help="Max tokens for a single expanded logical unit (default: max(budget, 2048))",
+    )
     p.add_argument("--json", action="store_true", help="Print JSON output")
     args = p.parse_args(argv)
 
@@ -98,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
                 reranker_max_length=args.rerank_max_length,
                 s1_weight=args.s1_weight,
                 doc_ids=args.doc_id,
+                complete_units=not args.raw_spans,
+                max_unit_tokens=args.max_unit_tokens,
             )
             if args.json:
                 print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))

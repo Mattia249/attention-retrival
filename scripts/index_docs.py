@@ -43,6 +43,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Device for document encoding & FastPlaid index build (default: auto)",
     )
     p.add_argument("--n-threads", type=int, default=8, help="CPU threads (default: 8)")
+    p.add_argument(
+        "--pdf-parser",
+        default="auto",
+        choices=["auto", "liteparse", "pymupdf"],
+        help="PDF parser backend (default: auto -> LiteParse with PyMuPDF fallback)",
+    )
+    p.add_argument(
+        "--pdf-ocr",
+        action="store_true",
+        help="Enable LiteParse OCR for scanned PDFs (requires local OCR backend)",
+    )
     p.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON summary")
     args = p.parse_args(argv)
@@ -52,6 +63,8 @@ def main(argv: list[str] | None = None) -> int:
         colbert_dir=args.colbert_dir,
         encode_device=args.device,
         n_threads=args.n_threads,
+        pdf_parser=args.pdf_parser,
+        pdf_ocr=args.pdf_ocr,
     ) as eng:
         indexed_docs = []
         errors = []

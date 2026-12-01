@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import bisect
 import gc
-import html
 import json
 import os
 import re
@@ -30,6 +29,17 @@ from typing import Any
 import numpy as np
 import torch
 
+from ar.logical_units import (
+    LogicalUnit,
+    delimited_to_markdown,
+    html_to_markdown,
+    is_liteparse_available,
+    pack_complete_logical_units,
+    parse_logical_units_from_text,
+    parse_pdf_liteparse,
+    strip_page_markers_clean,
+    units_to_table_metas,
+)
 from ar.search import colbert_long as CL
 from ar.search.doc_router import (
     ContextualPassageBM25,
@@ -69,13 +79,9 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
 
 _PAGE_LINE_RE = re.compile(r"^\[\[pagina\s+\d+\]\]\s*\n?", re.IGNORECASE | re.MULTILINE)
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$", re.MULTILINE)
-_HTML_SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_HTML_BLOCK_RE = re.compile(
-    r"</?(?:p|div|br|li|tr|h[1-6]|section|article|header|footer)\b[^>]*>", re.I
-)
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _MIN_PLAID_TOKENS = 64
+_VALID_PDF_PARSERS: frozenset[str] = frozenset({"auto", "liteparse", "pymupdf"})
 
 
 class ModelNotReadyError(RuntimeError):
@@ -100,14 +106,16 @@ class PageBound:
 
 @dataclass
 class ExtractedDocument:
-    """Normalized document text plus structural page and heading metadata."""
+    """Normalized document text plus structural page, heading, and logical-unit metadata."""
 
     text: str
     filename: str
     n_pages: int
     page_bounds: list[PageBound] = field(default_factory=list)
     headings: list[tuple[int, int, str]] = field(default_factory=list)
+    units: list[LogicalUnit] = field(default_factory=list)
     title: str = ""
+    parser_used: str = ""
 
 
 @dataclass(frozen=True)
@@ -142,6 +150,7 @@ class PassageHit:
     page_start: int | None = None
     page_end: int | None = None
     section_heading: str = ""
+    unit_types: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -183,15 +192,6 @@ def _normalize_text(raw: str) -> str:
     return txt.strip()
 
 
-def _strip_html(raw: str) -> str:
-    s = _HTML_SCRIPT_STYLE_RE.sub(" ", raw)
-    s = _HTML_BLOCK_RE.sub("\n", s)
-    s = _HTML_TAG_RE.sub(" ", s)
-    s = html.unescape(s)
-    lines = [" ".join(line.split()) for line in s.splitlines()]
-    return _normalize_text("\n".join(lines))
-
-
 def _extract_markdown_headings(text: str) -> list[tuple[int, int, str]]:
     out: list[tuple[int, int, str]] = []
     for m in _MD_HEADING_RE.finditer(text):
@@ -201,7 +201,7 @@ def _extract_markdown_headings(text: str) -> list[tuple[int, int, str]]:
     return out
 
 
-def _extract_pdf_bytes(data: bytes, filename: str) -> ExtractedDocument:
+def _extract_pdf_pymupdf_bytes(data: bytes, filename: str) -> ExtractedDocument:
     import pymupdf
 
     try:
@@ -279,6 +279,7 @@ def _extract_pdf_bytes(data: bytes, filename: str) -> ExtractedDocument:
             f"PDF {filename!r} contains no selectable text "
             "(it may be a scanned image requiring OCR)."
         )
+    units = parse_logical_units_from_text(full_text)
     title = headings[0][2] if headings else Path(filename).stem
     return ExtractedDocument(
         text=full_text,
@@ -286,17 +287,83 @@ def _extract_pdf_bytes(data: bytes, filename: str) -> ExtractedDocument:
         n_pages=n_pages,
         page_bounds=page_bounds,
         headings=headings,
+        units=units,
         title=title[:120],
+        parser_used="pymupdf",
     )
 
 
+def _extract_pdf_bytes(
+    data: bytes,
+    filename: str,
+    *,
+    pdf_parser: str = "auto",
+    pdf_ocr: bool = False,
+) -> ExtractedDocument:
+    mode = str(pdf_parser).strip().lower()
+    if mode not in _VALID_PDF_PARSERS:
+        raise ValueError(
+            f"Unsupported pdf_parser={pdf_parser!r}; "
+            f"expected one of {sorted(_VALID_PDF_PARSERS)}"
+        )
+
+    use_lp = mode == "liteparse" or (mode == "auto" and is_liteparse_available())
+    if use_lp:
+        if not is_liteparse_available():
+            raise DocumentExtractionError(
+                "pdf_parser='liteparse' requested, but `liteparse` is not installed. "
+                "Install it with `pip install liteparse` or use pdf_parser='pymupdf'."
+            )
+        try:
+            payload = parse_pdf_liteparse(
+                data,
+                filename,
+                ocr_enabled=bool(pdf_ocr),
+                keep_headers_footers=False,
+            )
+            if payload.text.strip():
+                return ExtractedDocument(
+                    text=payload.text,
+                    filename=filename,
+                    n_pages=payload.n_pages,
+                    page_bounds=[
+                        PageBound(page=p, char_start=cs, char_end=ce)
+                        for p, cs, ce in payload.page_bounds
+                    ],
+                    headings=payload.headings,
+                    units=payload.units,
+                    title=payload.title,
+                    parser_used="liteparse",
+                )
+            if mode == "liteparse":
+                raise DocumentExtractionError(
+                    f"PDF {filename!r} contains no selectable text "
+                    "(it may be a scanned image requiring OCR)."
+                )
+        except DocumentExtractionError:
+            raise
+        except Exception as exc:
+            if mode == "liteparse":
+                raise DocumentExtractionError(
+                    f"LiteParse failed on PDF {filename!r}: {exc}"
+                ) from exc
+            # In 'auto' mode, fall back cleanly to PyMuPDF if LiteParse hit a quirky PDF
+
+    return _extract_pdf_pymupdf_bytes(data, filename)
+
+
 def extract_document_from_text(text: str, filename: str = "document.txt") -> ExtractedDocument:
-    """Wrap raw UTF-8 text into an :class:`ExtractedDocument`."""
+    """Wrap raw UTF-8 text into an :class:`ExtractedDocument` with logical units."""
     norm = _normalize_text(text)
     if not norm:
         raise DocumentExtractionError(f"Document {filename!r} is empty.")
     ext = Path(filename).suffix.lower()
-    headings = _extract_markdown_headings(norm) if ext in (".md", ".markdown") else []
+    headings = (
+        _extract_markdown_headings(norm)
+        if ext in (".md", ".markdown", ".html", ".htm")
+        else _extract_markdown_headings(norm)
+    )
+    units = parse_logical_units_from_text(norm)
     title = headings[0][2] if headings else Path(filename).stem
     return ExtractedDocument(
         text=norm,
@@ -304,17 +371,25 @@ def extract_document_from_text(text: str, filename: str = "document.txt") -> Ext
         n_pages=1,
         page_bounds=[],
         headings=headings,
+        units=units,
         title=title[:120],
+        parser_used="markdown" if ext in (".md", ".markdown") else "text",
     )
 
 
-def extract_document_from_bytes(data: bytes, filename: str) -> ExtractedDocument:
-    """Extract normalized text and layout from raw file bytes (PDF, MD, HTML, TXT, etc.)."""
+def extract_document_from_bytes(
+    data: bytes,
+    filename: str,
+    *,
+    pdf_parser: str = "auto",
+    pdf_ocr: bool = False,
+) -> ExtractedDocument:
+    """Extract normalized text and structural logical units from raw file bytes."""
     if not data:
         raise DocumentExtractionError(f"Uploaded file {filename!r} is empty (0 bytes).")
     ext = Path(filename).suffix.lower()
     if ext == ".pdf" or data[:5] == b"%PDF-":
-        return _extract_pdf_bytes(data, filename)
+        return _extract_pdf_bytes(data, filename, pdf_parser=pdf_parser, pdf_ocr=pdf_ocr)
     if ext and ext not in SUPPORTED_EXTENSIONS:
         raise DocumentExtractionError(
             f"Unsupported file extension {ext!r} for {filename!r}. "
@@ -324,17 +399,36 @@ def extract_document_from_bytes(data: bytes, filename: str) -> ExtractedDocument
         raw = data.decode("utf-8")
     except UnicodeDecodeError:
         raw = data.decode("latin-1", errors="replace")
+    parser_tag = "text"
     if ext in (".html", ".htm"):
-        raw = _strip_html(raw)
-    return extract_document_from_text(raw, filename=filename)
+        raw = html_to_markdown(raw)
+        parser_tag = "html_markdown"
+    elif ext == ".csv":
+        raw = delimited_to_markdown(raw, delimiter=",")
+        parser_tag = "csv_markdown"
+    elif ext == ".tsv":
+        raw = delimited_to_markdown(raw, delimiter="\t")
+        parser_tag = "tsv_markdown"
+    elif ext in (".md", ".markdown"):
+        parser_tag = "markdown"
+    doc = extract_document_from_text(raw, filename=filename)
+    doc.parser_used = parser_tag
+    return doc
 
 
-def extract_document_from_path(path: Path | str) -> ExtractedDocument:
+def extract_document_from_path(
+    path: Path | str,
+    *,
+    pdf_parser: str = "auto",
+    pdf_ocr: bool = False,
+) -> ExtractedDocument:
     """Read and extract a supported document file from disk."""
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Document file not found: {p}")
-    return extract_document_from_bytes(p.read_bytes(), filename=p.name)
+    return extract_document_from_bytes(
+        p.read_bytes(), filename=p.name, pdf_parser=pdf_parser, pdf_ocr=pdf_ocr
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -416,6 +510,8 @@ class DocumentRetrievalEngine:
         phase_a_cfg: PhaseAConfig | None = None,
         preload_reranker: bool = False,
         preload_reranker_device: str = "cpu",
+        pdf_parser: str = "auto",
+        pdf_ocr: bool = False,
     ) -> None:
         self.kb_dir = Path(kb_dir).resolve()
         self.docs_dir = self.kb_dir / "docs"
@@ -432,6 +528,14 @@ class DocumentRetrievalEngine:
         self.bucket_tokens = int(bucket_tokens)
         self.nbits = int(nbits)
         self.phase_a_cfg = phase_a_cfg if phase_a_cfg is not None else PhaseAConfig()
+        pdf_mode = str(pdf_parser).strip().lower()
+        if pdf_mode not in _VALID_PDF_PARSERS:
+            raise ValueError(
+                f"Unsupported pdf_parser={pdf_parser!r}; "
+                f"expected one of {sorted(_VALID_PDF_PARSERS)}"
+            )
+        self.pdf_parser = pdf_mode
+        self.pdf_ocr = bool(pdf_ocr)
 
         self._lock = threading.RLock()
         self._tokenizer: Any | None = None
@@ -443,6 +547,7 @@ class DocumentRetrievalEngine:
         # Active in-memory serving state
         self._records: dict[str, DocumentRecord] = {}
         self._page_bounds: dict[str, list[PageBound]] = {}
+        self._units: dict[str, list[LogicalUnit]] = {}
         self._layouts: dict[str, CL.DocLayout] = {}
         self._corpus: E.CorpusDev | None = None
         self._plaid: CL.PlaidChunkFreeIndex | None = None
@@ -603,6 +708,7 @@ class DocumentRetrievalEngine:
         limiti = [0]
         layouts: dict[str, CL.DocLayout] = {}
         page_bounds_map: dict[str, list[PageBound]] = {}
+        units_map: dict[str, list[LogicalUnit]] = {}
 
         for did in doc_ids:
             ddir = self.docs_dir / did
@@ -612,11 +718,18 @@ class DocumentRetrievalEngine:
             meta = json.loads((ddir / "meta.json").read_text("utf-8"))
             pbs = [PageBound(**pb) for pb in meta.get("page_bounds", [])]
             hdgs = [(int(h[0]), int(h[1]), str(h[2])) for h in meta.get("headings", [])]
+            raw_units = meta.get("units")
+            if isinstance(raw_units, list) and raw_units:
+                doc_units = [LogicalUnit.from_dict(u) for u in raw_units]
+            else:
+                doc_units = parse_logical_units_from_text(txt)
+            units_map[did] = doc_units
+            table_metas = units_to_table_metas(doc_units, txt)
             layouts[did] = CL.DocLayout(
                 doc_id=did,
                 title=str(meta.get("title") or Path(meta.get("filename", did)).stem),
                 headings=hdgs,
-                tables=[],
+                tables=table_metas,
             )
             page_bounds_map[did] = pbs
             offsets.append(off)
@@ -626,6 +739,7 @@ class DocumentRetrievalEngine:
 
         self._layouts = layouts
         self._page_bounds = page_bounds_map
+        self._units = units_map
         corpus = E.CorpusDev(
             hidden_dir=self.kb_dir,
             doc_ids=doc_ids,
@@ -759,11 +873,12 @@ class DocumentRetrievalEngine:
                 ok = off[:, 1] > off[:, 0]
                 esclusi = ~ok
 
+            doc_units = ext_doc.units if ext_doc.units else parse_logical_units_from_text(text)
             layout = CL.DocLayout(
                 doc_id=doc_id,
                 title=ext_doc.title or Path(ext_doc.filename).stem,
                 headings=list(ext_doc.headings),
-                tables=[],
+                tables=units_to_table_metas(doc_units, text),
             )
             win_reserved = fixed_special + prefix_tokens
             windows = CL.compute_windows(
@@ -839,11 +954,16 @@ class DocumentRetrievalEngine:
                 created_at=now_iso,
                 metadata=dict(entry["extra_meta"]),
             )
+            doc_units = (
+                ext_doc.units if ext_doc.units else parse_logical_units_from_text(ext_doc.text)
+            )
             meta_obj = {
                 **rec.to_dict(),
                 "title": ext_doc.title,
+                "parser_used": ext_doc.parser_used,
                 "page_bounds": [pb.to_dict() for pb in ext_doc.page_bounds],
                 "headings": [[a, b, h] for a, b, h in ext_doc.headings],
+                "units": [u.to_dict() for u in doc_units],
             }
             (ddir / "meta.json").write_text(
                 json.dumps(meta_obj, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -884,7 +1004,9 @@ class DocumentRetrievalEngine:
         metadata: dict[str, Any] | None = None,
     ) -> DocumentRecord:
         """Ingest raw bytes of a supported file (PDF, Markdown, TXT, HTML, etc.)."""
-        ext = extract_document_from_bytes(data, filename=filename)
+        ext = extract_document_from_bytes(
+            data, filename=filename, pdf_parser=self.pdf_parser, pdf_ocr=self.pdf_ocr
+        )
         return self._ingest_extracted(
             ext, doc_id=doc_id, source_path=source_path, rebuild=rebuild, metadata=metadata
         )
@@ -899,7 +1021,9 @@ class DocumentRetrievalEngine:
     ) -> DocumentRecord:
         """Ingest a single file from disk."""
         p = Path(path).resolve()
-        ext = extract_document_from_path(p)
+        ext = extract_document_from_path(
+            p, pdf_parser=self.pdf_parser, pdf_ocr=self.pdf_ocr
+        )
         return self._ingest_extracted(
             ext, doc_id=doc_id, source_path=str(p), rebuild=rebuild, metadata=metadata
         )
@@ -955,7 +1079,9 @@ class DocumentRetrievalEngine:
         with self._lock:
             for fp in files:
                 try:
-                    ext = extract_document_from_path(fp)
+                    ext = extract_document_from_path(
+                        fp, pdf_parser=self.pdf_parser, pdf_ocr=self.pdf_ocr
+                    )
                     sha = D.sha256_testo(ext.text)
                     did = _make_doc_id(fp.name, sha)
                     existing = self._records.get(did)
@@ -1026,6 +1152,7 @@ class DocumentRetrievalEngine:
                 self._doc_router = None
                 self._passage_bm25 = None
                 self._doc_headers = []
+                self._units = {}
                 self._active_plaid_dir = None
                 if self.active_index_path.is_file():
                     self.active_index_path.unlink()
@@ -1176,6 +1303,8 @@ class DocumentRetrievalEngine:
         lam: float = 0.5,
         doc_ids: Sequence[str] | None = None,
         include_page_markers: bool = False,
+        complete_units: bool = True,
+        max_unit_tokens: int | None = None,
     ) -> QueryResult:
         """Search the knowledge base and return ranked, budget-packed document passages."""
         q_text = question.strip()
@@ -1306,50 +1435,99 @@ class DocumentRetrievalEngine:
                     layouts=self._layouts,
                     doc_headers=self._doc_headers,
                     cfg=rr_cfg,
-                    attach_table_headers=True,
+                    attach_table_headers=not complete_units,
                 )
                 used_rr = True
                 ms_rr = (time.perf_counter() - t2) * 1000.0
-            else:
+            elif not complete_units:
                 wins = CL._attach_table_headers(wins, corpus, self._layouts)
 
-            # 4. Pack unique-token spans up to exact budget_tokens & format PassageHits
+            # 4. Pack spans up to budget_tokens (complete logical units by default) & format hits
             t3 = time.perf_counter()
-            packed = E.applica_budget(wins, int(budget_tokens))
-            if top_k is not None and top_k > 0:
-                packed = packed[: int(top_k)]
-
             hits: list[PassageHit] = []
             tot_toks = 0
-            for rank, (d, a, b) in enumerate(packed, start=1):
-                did = corpus.doc_ids[d]
-                rec = self._records[did]
-                s0 = int(corpus.limiti[d])
-                off = corpus.offsets[d]
-                la = max(0, min(len(off) - 1, a - s0))
-                lb = max(la + 1, min(len(off), b - s0))
-                c0, c1 = int(off[la, 0]), int(off[lb - 1, 1])
-                raw_span = corpus.testi[did][c0:c1]
-                disp = raw_span if include_page_markers else _PAGE_LINE_RE.sub("", raw_span).strip()
-                p_start, p_end = _page_range_for_chars(self._page_bounds.get(did, ()), c0, c1)
-                lay = self._layouts.get(did)
-                hdg = lay.active_heading(c0) if lay is not None else ""
-                ntok = int(b - a)
-                tot_toks += ntok
-                hits.append(
-                    PassageHit(
-                        rank=rank,
-                        doc_id=did,
-                        filename=rec.filename,
-                        text=disp,
-                        n_tokens=ntok,
-                        char_start=c0,
-                        char_end=c1,
-                        page_start=p_start,
-                        page_end=p_end,
-                        section_heading=hdg,
-                    )
+            if complete_units:
+                packed_units = pack_complete_logical_units(
+                    wins,
+                    corpus,
+                    self._units,
+                    budget_tokens=int(budget_tokens),
+                    max_unit_tokens=max_unit_tokens,
+                    top_k=top_k,
                 )
+                for rank, ps in enumerate(packed_units, start=1):
+                    did = corpus.doc_ids[ps.doc_idx]
+                    rec = self._records[did]
+                    raw_span = (
+                        ps.override_text
+                        if ps.override_text is not None
+                        else corpus.testi[did][ps.char_start : ps.char_end]
+                    )
+                    disp = (
+                        raw_span if include_page_markers else strip_page_markers_clean(raw_span)
+                    )
+                    p_start, p_end = _page_range_for_chars(
+                        self._page_bounds.get(did, ()), ps.char_start, ps.char_end
+                    )
+                    lay = self._layouts.get(did)
+                    hdg = lay.active_heading(ps.char_start) if lay is not None else ""
+                    tot_toks += ps.n_tokens
+                    hits.append(
+                        PassageHit(
+                            rank=rank,
+                            doc_id=did,
+                            filename=rec.filename,
+                            text=disp,
+                            n_tokens=ps.n_tokens,
+                            char_start=ps.char_start,
+                            char_end=ps.char_end,
+                            page_start=p_start,
+                            page_end=p_end,
+                            section_heading=hdg,
+                            unit_types=list(ps.unit_types),
+                        )
+                    )
+            else:
+                packed = E.applica_budget(wins, int(budget_tokens))
+                if top_k is not None and top_k > 0:
+                    packed = packed[: int(top_k)]
+
+                for rank, (d, a, b) in enumerate(packed, start=1):
+                    did = corpus.doc_ids[d]
+                    rec = self._records[did]
+                    s0 = int(corpus.limiti[d])
+                    off = corpus.offsets[d]
+                    la = max(0, min(len(off) - 1, a - s0))
+                    lb = max(la + 1, min(len(off), b - s0))
+                    c0, c1 = int(off[la, 0]), int(off[lb - 1, 1])
+                    raw_span = corpus.testi[did][c0:c1]
+                    disp = (
+                        raw_span
+                        if include_page_markers
+                        else _PAGE_LINE_RE.sub("", raw_span).strip()
+                    )
+                    p_start, p_end = _page_range_for_chars(
+                        self._page_bounds.get(did, ()), c0, c1
+                    )
+                    lay = self._layouts.get(did)
+                    hdg = lay.active_heading(c0) if lay is not None else ""
+                    ntok = int(b - a)
+                    tot_toks += ntok
+                    hits.append(
+                        PassageHit(
+                            rank=rank,
+                            doc_id=did,
+                            filename=rec.filename,
+                            text=disp,
+                            n_tokens=ntok,
+                            char_start=c0,
+                            char_end=c1,
+                            page_start=p_start,
+                            page_end=p_end,
+                            section_heading=hdg,
+                            unit_types=[],
+                        )
+                    )
 
             ms_post = (time.perf_counter() - t3) * 1000.0
             ms_tot = ms_qenc + ms_s1 + ms_rr + ms_post
@@ -1398,6 +1576,9 @@ class DocumentRetrievalEngine:
                 "encode_device": self.encode_device,
                 "cuda_available": bool(torch.cuda.is_available()),
                 "n_threads": self.n_threads,
+                "pdf_parser": self.pdf_parser,
+                "pdf_ocr": self.pdf_ocr,
+                "liteparse_available": is_liteparse_available(),
                 "colbert_ready": (self.colbert_dir / "model_int8.onnx").is_file()
                 and (self.colbert_dir / "model.safetensors").is_file(),
                 "reranker_ready": (self.reranker_dir / "model_int8.onnx").is_file(),

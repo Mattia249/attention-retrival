@@ -53,17 +53,19 @@ python scripts/setup_models.py --only colbert
 
 ### 3. Index your documents (CLI)
 
-Supports `.pdf` (via PyMuPDF with per-page citations), `.md`, `.txt`, `.html`, `.csv`, `.json`, `.rst`:
+Supports `.pdf` (parsed via **LiteParse** — Apache 2.0 Rust+PDFium layout parser with tables, headings, lists, and per-page citations, with automatic PyMuPDF fallback), `.md`, `.txt`, `.html`, `.csv`, `.tsv`, `.json`, `.rst`:
 
 ```bash
 python scripts/index_docs.py --input ./my_documents --kb ./kb
-# Optional: force CPU indexing if no GPU is available
-python scripts/index_docs.py --input contract.pdf bilancio.pdf --kb ./kb --device cpu
+# Optional: force CPU indexing if no GPU is available, or choose PDF parser (auto|liteparse|pymupdf)
+python scripts/index_docs.py --input contract.pdf bilancio.pdf --kb ./kb --device cpu --pdf-parser liteparse
 ```
 
-Embeddings are cached per document inside `kb/docs/<doc_id>/`, so re-running skips unchanged files and adding/deleting documents only encodes what changed.
+Embeddings and structural logical units (tables, lists, code blocks, headings, paragraphs) are cached per document inside `kb/docs/<doc_id>/`, so re-running skips unchanged files and adding/deleting documents only encodes what changed.
 
 ### 4. Query your documents (CLI)
+
+By default (`complete_units=True`), returned passages expand automatically to **complete logical units** (e.g., hitting any cell/row of a table returns the entire table with header and all rows, never sliced mid-table or mid-paragraph; pass `--raw-spans` or `complete_units=False` to disable):
 
 ```bash
 # Fast 100% CPU Stage-1 search (default)
@@ -113,10 +115,10 @@ curl -X POST "http://127.0.0.1:8000/documents/upload" \
   -F "files=@contract.pdf" \
   -F "files=@notes.md"
 
-# Query (Stage-1 100% CPU, default)
+# Query (Stage-1 100% CPU, complete logical units enabled by default)
 curl -X POST "http://127.0.0.1:8000/query" \
   -H "Content-Type: application/json" \
-  -d '{"query": "What is the termination fee?", "budget_tokens": 2048, "use_reranker": false}'
+  -d '{"query": "What is the termination fee?", "budget_tokens": 2048, "use_reranker": false, "complete_units": true}'
 
 # Query with opt-in Stage-2 reranker (CPU ONNX INT8 or GPU)
 curl -X POST "http://127.0.0.1:8000/query" \
