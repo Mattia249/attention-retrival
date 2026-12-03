@@ -1,5 +1,5 @@
-# Dipendenze di base (test, config, estrazione PDF).
-# Nota: i numeri di default stanno solo in docs/05-numeri-di-riferimento.md.
+# Base dependencies (tests, config, PDF extraction).
+# Note: default numbers live only in docs/05-reference-numbers.md.
 numpy>=1.26
 pyyaml>=6.0
 pyarrow>=15

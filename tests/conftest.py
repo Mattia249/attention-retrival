@@ -1,4 +1,4 @@
-"""Percorso di import durante i test (funziona anche senza installare il pacchetto)."""
+"""Import path setup for tests (works without installing the package)."""
 
 from __future__ import annotations
 

@@ -33,9 +33,9 @@ from torch.utils.data import DataLoader
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
-sys.path.insert(0, str(RADICE / "scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -50,10 +50,10 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
 def _eval_checkpoint_dev1(ckpt_dir: Path) -> dict[str, Any]:
     """Quick exact-GPU evaluation on internal dev1 (499 valid questions) using our Triton index."""
     import baseline_colbert as BC
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
     corpus, items = BC._load_dev1()
-    layouts = CL.load_doc_layouts(corpus, RADICE / "data" / "extracted")
+    layouts = CL.load_doc_layouts(corpus, ROOT / "data" / "extracted")
     enc = CL.ColBERTLongEncoder(str(ckpt_dir), device="cuda", local_files_only=True)
     q_gpu = enc.encode_queries([it["question"] for it in items], batch_size=32)
     store = CL.TokenDocStore.encode_corpus(
@@ -76,9 +76,9 @@ def _eval_checkpoint_dev1(ckpt_dir: Path) -> dict[str, Any]:
             {
                 "qid": it["qid"],
                 "doc_id": it["doc_id"],
-                "lingua": it["lingua"],
+                "lang": it.get("lang") or it["lingua"],
                 "type": it["type"],
-                "gruppo": it["gruppo"],
+                "gruppo": it.get("group") or it["gruppo"],
                 **BC._eval_window_list(wins, corpus, it),
             }
         )
@@ -90,7 +90,7 @@ def _eval_checkpoint_dev1(ckpt_dir: Path) -> dict[str, Any]:
 
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
-    from ar.train.colbert_distill import (
+    from cr.train.colbert_distill import (
         ColBERTDistillDataset,
         ColBERTDistillLoss,
         LengthBucketBatchSampler,
@@ -327,7 +327,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         summary["dev1_eval"] = _eval_checkpoint_dev1(final_ckpt)
         a = summary["dev1_eval"]["all"]
         print(
-            f"[DEV1 EVAL] 2K={a['primo_2k'][0]:.2f} | ogni={a['ogni_2k'][0]:.2f} | "
+            f"[DEV1 EVAL] 2K={a['primo_2k'][0]:.2f} | all_spans={a['ogni_2k'][0]:.2f} | "
             f"4K={a['primo_4k'][0]:.2f} | p128={a['pool128'][0]:.2f}",
             flush=True,
         )
@@ -341,7 +341,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--data", type=Path, required=True, help="distill_train.jsonl produced by prepara_training_colbert.py")
+    p.add_argument("--data", type=Path, required=True, help="distill_train.jsonl produced by prepare_colbert_training.py")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--base-model", type=str, default="lightonai/mLateOn")
     p.add_argument("--mode", choices=("lora", "full"), default="lora")
@@ -378,9 +378,9 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     if not args.cpu and torch.cuda.is_available():
-        from sonda6_comune import guardia_gpu
+        from probe6_common import gpu_guard
 
-        guardia_gpu("train_colbert")
+        gpu_guard("train_colbert")
     train(args)
     return 0
 

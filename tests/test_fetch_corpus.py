@@ -1,4 +1,4 @@
-"""Validazione dei PDF del corpus (senza rete): testo, scansioni, lingua, segnali di difficolta`."""
+"""Offline corpus PDF validation: text layer, scans, language detection, difficulty signals."""
 
 from __future__ import annotations
 
@@ -14,66 +14,69 @@ fitz = pytest.importorskip("fitz")
 
 import fetch_corpus  # noqa: E402
 
-TESTO_IT = (
+TEXT_IT = (
     "Il bilancio consolidato del gruppo evidenzia che i ricavi sono aumentati rispetto "
     "all'esercizio precedente, grazie alla crescita dei volumi e alla redditivita` delle "
     "attivita` nel settore dei servizi. Non sono state rilevate perdite durevoli di valore "
     "e il patrimonio netto della societa` e` stato incrementato nel corso dell'anno. "
 ) * 4
-TESTO_EN = (
+TEXT_EN = (
     "The consolidated income statement shows that revenues have increased compared with the "
     "previous year, driven by higher volumes and by the profitability of the services business. "
     "No impairment was recognised and the equity of the group has grown over the period. "
 ) * 4
 
 
-def _pdf(percorso: Path, pagine: int, testo: str | None, grafica: bool = False) -> Path:
+def _make_pdf(path: Path, pages: int, text: str | None, graphics: bool = False) -> Path:
     doc = fitz.open()
-    for _i in range(pagine):
+    for _i in range(pages):
         p = doc.new_page()
-        if testo:
-            p.insert_textbox(fitz.Rect(40, 40, 550, 780), testo, fontsize=9)
-        if grafica:
-            for k in range(60):  # molti tratti vettoriali: un "grafico"
+        if text:
+            p.insert_textbox(fitz.Rect(40, 40, 550, 780), text, fontsize=9)
+        if graphics:
+            for k in range(60):  # many vector strokes: a "chart"
                 p.draw_line((60 + k * 6, 700), (60 + k * 6, 700 - (k % 9) * 12))
-        if not testo:  # "scansione": nessun testo, solo un'immagine
+        if not text:  # "scan": no text, image only
             pm = fitz.Pixmap(fitz.csGRAY, fitz.IRect(0, 0, 80, 80), False)
             pm.set_rect(pm.irect, (200,))
             p.insert_image(fitz.Rect(40, 40, 500, 700), pixmap=pm)
-    doc.save(percorso)
+    doc.save(path)
     doc.close()
-    return percorso
+    return path
 
 
-def test_pdf_con_testo_e_grafica_passa_e_viene_misurato(tmp_path):
-    m = fetch_corpus.valuta_pdf(_pdf(tmp_path / "a.pdf", 12, TESTO_IT, grafica=True))
+def test_pdf_with_text_and_graphics_passes_and_is_measured(tmp_path):
+    m = fetch_corpus.inspect_pdf(_make_pdf(tmp_path / "a.pdf", 12, TEXT_IT, graphics=True))
     assert m["pagine"] == 12 and m["caratteri_pagina"] >= 150
     assert m["lingua_rilevata"] == "it"
-    assert m["f_grafica"] is True  # molti disegni per pagina
-    assert m["f_senza_indice"] is True  # nessun segnalibro
+    assert m["f_grafica"] is True  # many drawings per page
+    assert m["f_senza_indice"] is True  # no bookmarks
     assert m["n_segnali"] >= 2
 
 
-def test_lingua_inglese(tmp_path):
-    assert fetch_corpus.valuta_pdf(_pdf(tmp_path / "b.pdf", 8, TESTO_EN))["lingua_rilevata"] == "en"
+def test_english_language_detection(tmp_path):
+    assert (
+        fetch_corpus.inspect_pdf(_make_pdf(tmp_path / "b.pdf", 8, TEXT_EN))["lingua_rilevata"]
+        == "en"
+    )
 
 
-def test_scansione_senza_strato_di_testo_si_scarta(tmp_path):
-    with pytest.raises(ValueError, match="senza strato di testo"):
-        fetch_corpus.valuta_pdf(_pdf(tmp_path / "c.pdf", 10, None))
+def test_scan_without_text_layer_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="no text layer"):
+        fetch_corpus.inspect_pdf(_make_pdf(tmp_path / "c.pdf", 10, None))
 
 
-def test_documento_troppo_corto_si_scarta(tmp_path):
-    with pytest.raises(ValueError, match="troppo corto"):
-        fetch_corpus.valuta_pdf(_pdf(tmp_path / "d.pdf", 2, TESTO_IT))
+def test_too_short_document_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="too short"):
+        fetch_corpus.inspect_pdf(_make_pdf(tmp_path / "d.pdf", 2, TEXT_IT))
 
 
-def test_file_corrotto_si_scarta(tmp_path):
+def test_corrupt_file_is_rejected(tmp_path):
     p = tmp_path / "e.pdf"
-    p.write_bytes(b"%PDF-1.4\nnon un pdf davvero")
+    p.write_bytes(b"%PDF-1.4\nnot really a pdf")
     with pytest.raises(ValueError):
-        fetch_corpus.valuta_pdf(p)
+        fetch_corpus.inspect_pdf(p)
 
 
-def test_rileva_lingua_testo_breve_e_ignoto():
-    assert fetch_corpus.rileva_lingua("ciao") == "?"
+def test_detect_language_short_and_unknown_text():
+    assert fetch_corpus.detect_language("ciao") == "?"

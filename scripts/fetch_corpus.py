@@ -1,27 +1,21 @@
 #!/usr/bin/env python
-"""Scarica e valuta i PDF aziendali del corpus (documenti "difficili da parsare").
+"""Download and assess corporate PDFs for the corpus (hard-to-parse documents).
 
-Ogni riga di un file di candidati (``data/raw/corpus/candidati/<categoria>.jsonl``) e` un URL
-con i suoi metadati; il downloader:
+Each line in a candidates file (``data/raw/corpus/candidati/<category>.jsonl``) holds a URL plus
+metadata; the downloader:
 
-1. rispetta ``robots.txt`` e aspetta tra due richieste allo stesso host; su 403/429 non
-   insiste e non aggira il blocco (l'URL va nei rifiutati con il motivo);
-2. accetta solo PDF veri (magic ``%PDF``), non cifrati, con strato di testo (le scansioni
-   si scartano: l'estrazione usa il testo del PDF, docs/fasi/M0 T3);
-3. misura la **difficolta` di parsing** su un campione di pagine: tabelle, grafici vettoriali,
-   immagini, indice/segnalibri presenti o no, lingua;
-4. salva ``data/raw/corpus/<tipo>/<doc_id>.pdf`` con ``doc_id`` = SHA-256 dei byte (primi 16
-   caratteri, docs/02) e scrive ``manifest.<categoria>.jsonl`` e ``rifiutati.jsonl``.
+1. respects ``robots.txt`` and enforces per-host crawl delays without bypassing HTTP 401/403/429;
+2. accepts only valid unencrypted PDFs (``%PDF`` magic) with a text layer (scans are rejected);
+3. measures **parsing difficulty** across sampled pages: tables, vector drawings, images, ToC
+   presence, detected language;
+4. stores ``data/raw/corpus/<type>/<doc_id>.pdf`` where ``doc_id`` is the first 16 hex chars of the
+   byte SHA-256 and records ``manifest.<category>.jsonl`` and ``rifiutati.jsonl``.
 
-Uso::
+Usage::
 
-    python scripts/fetch_corpus.py --candidati data/raw/corpus/candidati/bilanci.jsonl
-    python scripts/fetch_corpus.py --unisci      # manifest.jsonl unico, senza duplicati
-    python scripts/fetch_corpus.py --rapporto    # conteggi per tipo/lingua e difficolta`
-
-Campi di una riga di candidati: ``url``, ``tipo``, ``lingua`` (it/en), ``emittente``,
-``anno`` (opz.), ``titolo`` (opz.), ``fonte`` (opz.). Il file e` riprendibile: gli URL
-gia` visti (scaricati o rifiutati) non si riscaricano.
+    python scripts/fetch_corpus.py --candidates data/raw/corpus/candidati/bilanci.jsonl
+    python scripts/fetch_corpus.py --merge       # unified manifest.jsonl without duplicates
+    python scripts/fetch_corpus.py --report      # counts by type/language and difficulty
 """
 
 from __future__ import annotations
@@ -43,68 +37,67 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "data" / "raw" / "corpus"
-UA = "AttentionRetrievalCorpus/0.1 (research dataset builder)"
+UA = "ChunklessRetrievalCorpus/0.1 (research dataset builder)"
 
 MAX_MB = 250
-MIN_PAGINE = 6
-MIN_CARATTERI_PAGINA = 150  # sotto: probabile scansione senza strato di testo
-CAMPIONE_TESTO = 14
-CAMPIONE_TABELLE = 6
+MIN_PAGES = 6
+MIN_CHARS_PER_PAGE = 150  # below: likely scanned PDF without text layer
+TEXT_SAMPLE = 14
+TABLE_SAMPLE = 6
 
-# parole funzione per riconoscere la lingua senza dipendenze
-STOPWORD = {
+STOPWORDS = {
     "it": ["il", "lo", "la", "i", "gli", "le", "di", "del", "della", "dei", "delle", "che", "per", "con", "non", "una", "un", "sono", "nel", "nella", "alla", "anche", "come", "piu`", "più", "dal", "dalla", "al", "ai", "sul", "sulla", "tra", "fra", "e", "è"],
     "en": ["the", "of", "and", "to", "in", "is", "that", "for", "with", "as", "on", "by", "are", "this", "be", "from", "or", "an", "at", "which", "has", "have", "its", "was", "were", "not"],
     "es": ["el", "la", "los", "las", "de", "del", "que", "en", "y", "un", "una", "por", "con", "para", "es", "se", "su", "al", "lo", "como", "más"],
     "fr": ["le", "la", "les", "des", "du", "de", "et", "en", "un", "une", "pour", "que", "qui", "dans", "est", "sur", "au", "aux", "par", "avec", "pas"],
     "de": ["der", "die", "das", "und", "von", "den", "zu", "mit", "ist", "im", "dem", "für", "auf", "nicht", "ein", "eine", "sich", "als", "auch"],
-}
+}  # fmt: skip
 
 
-def rileva_lingua(testo: str) -> str:
-    parole = re.findall(r"[a-zà-öø-ÿ`']+", testo.lower())
-    if len(parole) < 40:
+def detect_language(text: str) -> str:
+    words = re.findall(r"[a-zà-öø-ÿ`']+", text.lower())
+    if len(words) < 40:
         return "?"
-    conta = Counter(parole)
-    punti = {lg: sum(conta[w] for w in set(ws)) for lg, ws in STOPWORD.items()}
-    migliore = max(punti, key=punti.get)
-    return migliore if punti[migliore] >= 0.04 * len(parole) else "?"
+    counts = Counter(words)
+    scores = {lg: sum(counts[w] for w in set(ws)) for lg, ws in STOPWORDS.items()}
+    best = max(scores, key=scores.get)
+    return best if scores[best] >= 0.04 * len(words) else "?"
 
 
-def valuta_pdf(percorso: Path) -> dict:
-    """Apre il PDF e misura strato di testo e difficolta`. Alza ValueError se da scartare."""
+def inspect_pdf(path: Path) -> dict:
+    """Open PDF and measure text layer & parsing difficulty; raise ``ValueError`` if rejected."""
     import fitz  # PyMuPDF
 
     try:
-        doc = fitz.open(percorso)
-    except Exception as e:  # file corrotto
-        raise ValueError(f"non apribile: {type(e).__name__}") from e
+        doc = fitz.open(path)
+    except Exception as e:
+        raise ValueError(f"cannot open: {type(e).__name__}") from e
     with doc:
         if doc.needs_pass or doc.is_encrypted:
-            raise ValueError("cifrato")
+            raise ValueError("encrypted")
         n = doc.page_count
-        if n < MIN_PAGINE:
-            raise ValueError(f"troppo corto ({n} pagine)")
-        passo = max(1, n // CAMPIONE_TESTO)
-        campione = list(range(0, n, passo))[:CAMPIONE_TESTO]
-        caratteri, immagini, disegni, testo_campione = [], [], [], []
-        for i in campione:
-            pagina = doc[i]
-            t = pagina.get_text("text") or ""
-            caratteri.append(len(t))
-            testo_campione.append(t)
-            immagini.append(len(pagina.get_images(full=False)))
+        if n < MIN_PAGES:
+            raise ValueError(f"too short ({n} pages)")
+        step = max(1, n // TEXT_SAMPLE)
+        sample = list(range(0, n, step))[:TEXT_SAMPLE]
+        chars, images, drawings, sample_text = [], [], [], []
+        for i in sample:
+            page = doc[i]
+            t = page.get_text("text") or ""
+            chars.append(len(t))
+            sample_text.append(t)
+            images.append(len(page.get_images(full=False)))
             try:
-                disegni.append(len(pagina.get_cdrawings()))
+                drawings.append(len(page.get_cdrawings()))
             except Exception:
-                disegni.append(0)
-        mediana_car = statistics.median(caratteri)
-        if mediana_car < MIN_CARATTERI_PAGINA:
-            raise ValueError(f"senza strato di testo ({mediana_car:.0f} caratteri/pagina)")
-        tabelle = []
-        for i in campione[:: max(1, len(campione) // CAMPIONE_TABELLE)][:CAMPIONE_TABELLE]:
+                drawings.append(0)
+        median_chars = statistics.median(chars)
+        if median_chars < MIN_CHARS_PER_PAGE:
+            raise ValueError(f"no text layer ({median_chars:.0f} chars/page)")
+        tables = []
+        for i in sample[:: max(1, len(sample) // TABLE_SAMPLE)][:TABLE_SAMPLE]:
             try:
-                tabelle.append(len(doc[i].find_tables().tables))
+                tables.append(len(doc[i].find_tables().tables))
             except Exception:
                 continue
         try:
@@ -112,18 +105,18 @@ def valuta_pdf(percorso: Path) -> dict:
         except Exception:
             toc = 0
         meta = doc.metadata or {}
-    k = len(campione)
+    k = len(sample)
+    # Preserve manifest field names used on disk in data/raw/corpus/manifest*.jsonl
     m = {
         "pagine": n,
-        "caratteri_pagina": round(mediana_car),
-        "immagini_pagina": round(sum(immagini) / k, 2),
-        "disegni_pagina": round(sum(disegni) / k, 1),
-        "tabelle_pagina": round(sum(tabelle) / len(tabelle), 2) if tabelle else None,
+        "caratteri_pagina": round(median_chars),
+        "immagini_pagina": round(sum(images) / k, 2),
+        "disegni_pagina": round(sum(drawings) / k, 1),
+        "tabelle_pagina": round(sum(tables) / len(tables), 2) if tables else None,
         "voci_indice": toc,
-        "lingua_rilevata": rileva_lingua(" ".join(testo_campione)),
+        "lingua_rilevata": detect_language(" ".join(sample_text)),
         "titolo_pdf": (meta.get("title") or "")[:160],
     }
-    # segnali (euristica di difficolta`, non verita`): tabelle, grafica, gerarchia non dichiarata
     m["f_tabelle"] = bool((m["tabelle_pagina"] or 0) >= 0.3)
     m["f_grafica"] = bool(m["immagini_pagina"] >= 0.5 or m["disegni_pagina"] >= 40)
     m["f_senza_indice"] = bool(toc < max(3, n // 40))
@@ -131,15 +124,15 @@ def valuta_pdf(percorso: Path) -> dict:
     return m
 
 
-class Scaricatore:
-    def __init__(self, ritardo: float, tag: str) -> None:
-        self.ritardo = ritardo
+class Downloader:
+    def __init__(self, delay: float, tag: str) -> None:
+        self.delay = delay
         self.tag = tag
-        self.blocco_fitz = threading.Lock()  # PyMuPDF non e` thread-safe
-        self.blocco_host: dict[str, threading.Lock] = defaultdict(threading.Lock)
-        self.ultimo: dict[str, float] = {}
+        self.fitz_lock = threading.Lock()  # PyMuPDF is not thread-safe
+        self.host_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+        self.last_req: dict[str, float] = {}
         self.robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
-        self.blocco_log = threading.Lock()
+        self.log_lock = threading.Lock()
 
     def _robots_ok(self, url: str) -> bool:
         p = urllib.parse.urlparse(url)
@@ -153,155 +146,156 @@ class Scaricatore:
                 rp.parse(r.text.splitlines() if r.status_code == 200 else [])
                 self.robots[host] = rp
             except Exception:
-                self.robots[host] = None  # robots non raggiungibile: si procede
+                self.robots[host] = None
         rp = self.robots[host]
         return True if rp is None else rp.can_fetch(UA, url)
 
-    def _attendi(self, host: str) -> None:
-        with self.blocco_host[host]:
-            pausa = self.ritardo - (time.monotonic() - self.ultimo.get(host, 0.0))
-            if pausa > 0:
-                time.sleep(pausa)
-            self.ultimo[host] = time.monotonic()
+    def _wait_host(self, host: str) -> None:
+        with self.host_locks[host]:
+            pause = self.delay - (time.monotonic() - self.last_req.get(host, 0.0))
+            if pause > 0:
+                time.sleep(pause)
+            self.last_req[host] = time.monotonic()
 
-    def scarica(self, riga: dict) -> dict:
+    def fetch(self, row: dict) -> dict:
         import requests
 
-        url = riga["url"]
+        url = row["url"]
         host = urllib.parse.urlparse(url).netloc
         if not self._robots_ok(url):
-            return {**riga, "esito": "rifiutato", "motivo": "robots.txt"}
+            return {**row, "esito": "rifiutato", "motivo": "robots.txt"}
         tmp = OUT / "_tmp" / f"{self.tag}-{threading.get_ident()}.pdf"
         tmp.parent.mkdir(parents=True, exist_ok=True)
-        self._attendi(host)
+        self._wait_host(host)
         try:
             with requests.get(
                 url, headers={"User-Agent": UA}, stream=True, timeout=(15, 60), allow_redirects=True
             ) as r:
                 if r.status_code in (403, 429, 401):
-                    return {**riga, "esito": "rifiutato", "motivo": f"HTTP {r.status_code} (non aggiro)"}
+                    return {**row, "esito": "rifiutato", "motivo": f"HTTP {r.status_code} (not bypassed)"}
                 if r.status_code != 200:
-                    return {**riga, "esito": "rifiutato", "motivo": f"HTTP {r.status_code}"}
-                dichiarata = int(r.headers.get("content-length") or 0)
-                if dichiarata > MAX_MB * 2**20:
-                    return {**riga, "esito": "rifiutato", "motivo": f"troppo grande ({dichiarata >> 20} MB)"}
-                h, tot, prima = hashlib.sha256(), 0, True
+                    return {**row, "esito": "rifiutato", "motivo": f"HTTP {r.status_code}"}
+                declared = int(r.headers.get("content-length") or 0)
+                if declared > MAX_MB * 2**20:
+                    return {**row, "esito": "rifiutato", "motivo": f"too large ({declared >> 20} MB)"}
+                h, total, first = hashlib.sha256(), 0, True
                 with open(tmp, "wb") as f:
-                    for blocco in r.iter_content(1 << 20):
-                        if prima:
-                            if not blocco.lstrip()[:5].startswith(b"%PDF"):
-                                return {**riga, "esito": "rifiutato", "motivo": "non e` un PDF"}
-                            prima = False
-                        tot += len(blocco)
-                        if tot > MAX_MB * 2**20:
-                            return {**riga, "esito": "rifiutato", "motivo": f"oltre {MAX_MB} MB"}
-                        h.update(blocco)
-                        f.write(blocco)
-                url_finale = r.url
+                    for chunk in r.iter_content(1 << 20):
+                        if first:
+                            if not chunk.lstrip()[:5].startswith(b"%PDF"):
+                                return {**row, "esito": "rifiutato", "motivo": "not a PDF"}
+                            first = False
+                        total += len(chunk)
+                        if total > MAX_MB * 2**20:
+                            return {**row, "esito": "rifiutato", "motivo": f"over {MAX_MB} MB"}
+                        h.update(chunk)
+                        f.write(chunk)
+                final_url = r.url
         except Exception as e:
-            return {**riga, "esito": "rifiutato", "motivo": f"rete: {type(e).__name__}"}
+            return {**row, "esito": "rifiutato", "motivo": f"network: {type(e).__name__}"}
         doc_id = h.hexdigest()[:16]
         try:
-            with self.blocco_fitz:
-                metriche = valuta_pdf(tmp)
+            with self.fitz_lock:
+                metrics = inspect_pdf(tmp)
         except ValueError as e:
             tmp.unlink(missing_ok=True)
-            return {**riga, "esito": "rifiutato", "motivo": str(e)}
-        cartella = OUT / re.sub(r"[^a-z0-9_-]", "", str(riga.get("tipo", "altro")).lower())
-        cartella.mkdir(parents=True, exist_ok=True)
-        dest = cartella / f"{doc_id}.pdf"
+            return {**row, "esito": "rifiutato", "motivo": str(e)}
+        folder = OUT / re.sub(r"[^a-z0-9_-]", "", str(row.get("tipo", "altro")).lower())
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / f"{doc_id}.pdf"
         if dest.exists():
             tmp.unlink(missing_ok=True)
-            return {**riga, "esito": "rifiutato", "motivo": f"duplicato di {doc_id}"}
+            return {**row, "esito": "rifiutato", "motivo": f"duplicate of {doc_id}"}
         tmp.replace(dest)
         return {
-            **riga,
+            **row,
             "esito": "ok",
             "doc_id": doc_id,
             "path": str(dest.relative_to(ROOT)).replace("\\", "/"),
-            "url_finale": url_finale,
-            "pdf_bytes": tot,
+            "url_finale": final_url,
+            "pdf_bytes": total,
             "scaricato": datetime.now(UTC).isoformat(timespec="seconds"),
-            **metriche,
+            **metrics,
         }
 
 
-def leggi_jsonl(p: Path) -> list[dict]:
+def read_jsonl(p: Path) -> list[dict]:
     if not p.is_file():
         return []
     return [json.loads(r) for r in p.read_text("utf-8").splitlines() if r.strip()]
 
 
-def url_visti() -> set[str]:
-    visti: set[str] = set()
+def seen_urls() -> set[str]:
+    seen: set[str] = set()
     for p in OUT.glob("manifest*.jsonl"):
-        visti |= {r.get("url") for r in leggi_jsonl(p)}
-    visti |= {r.get("url") for r in leggi_jsonl(OUT / "rifiutati.jsonl")}
-    return visti
+        seen |= {r.get("url") for r in read_jsonl(p)}
+    seen |= {r.get("url") for r in read_jsonl(OUT / "rifiutati.jsonl")}
+    return seen
 
 
-def cmd_scarica(a: argparse.Namespace) -> int:
-    candidati_file = Path(a.candidati)
-    categoria = candidati_file.stem
+def cmd_download(a: argparse.Namespace) -> int:
+    cand_file = Path(a.candidates)
+    category = cand_file.stem
     OUT.mkdir(parents=True, exist_ok=True)
-    righe = [r for r in leggi_jsonl(candidati_file) if r.get("url")]
-    visti = url_visti()
-    # dedup interno per URL, poi si salta quanto e` gia` stato visto
-    unici = {r["url"]: r for r in righe if r["url"] not in visti}
-    da_fare = list(unici.values())
-    print(f"[{categoria}] {len(righe)} candidati, {len(da_fare)} nuovi", flush=True)
-    s = Scaricatore(a.ritardo, categoria)
-    manifest = OUT / f"manifest.{categoria}.jsonl"
+    rows = [r for r in read_jsonl(cand_file) if r.get("url")]
+    seen = seen_urls()
+    unique = {r["url"]: r for r in rows if r["url"] not in seen}
+    todo = list(unique.values())
+    print(f"[{category}] {len(rows)} candidates, {len(todo)} new", flush=True)
+    dl = Downloader(a.delay, category)
+    manifest = OUT / f"manifest.{category}.jsonl"
     ok = no = 0
     with ThreadPoolExecutor(max_workers=a.workers) as ex:
-        for esito in ex.map(s.scarica, da_fare):
-            with s.blocco_log:
-                if esito["esito"] == "ok":
+        for res in ex.map(dl.fetch, todo):
+            with dl.log_lock:
+                if res["esito"] == "ok":
                     ok += 1
                     with open(manifest, "a", encoding="utf-8") as f:
-                        f.write(json.dumps(esito, ensure_ascii=False) + "\n")
+                        f.write(json.dumps(res, ensure_ascii=False) + "\n")
                     print(
-                        f"  ok  {esito['emittente'][:22]:22} {esito['pagine']:4}p "
-                        f"seg={esito['n_segnali']} {esito['lingua_rilevata']} {esito['url'][:70]}",
+                        f"  ok  {res['emittente'][:22]:22} {res['pagine']:4}p "
+                        f"sig={res['n_segnali']} {res['lingua_rilevata']} {res['url'][:70]}",
                         flush=True,
                     )
                 else:
                     no += 1
                     with open(OUT / "rifiutati.jsonl", "a", encoding="utf-8") as f:
-                        f.write(json.dumps(esito, ensure_ascii=False) + "\n")
-                    print(f"  --  {esito.get('motivo')}: {esito['url'][:80]}", flush=True)
-    print(f"[{categoria}] scaricati {ok}, rifiutati {no}")
+                        f.write(json.dumps(res, ensure_ascii=False) + "\n")
+                    print(f"  --  {res.get('motivo')}: {res['url'][:80]}", flush=True)
+    print(f"[{category}] downloaded {ok}, rejected {no}")
     return 0
 
 
-def cmd_unisci(_: argparse.Namespace) -> int:
-    viste: dict[str, dict] = {}
+def cmd_merge(_: argparse.Namespace) -> int:
+    seen: dict[str, dict] = {}
     for p in sorted(OUT.glob("manifest.*.jsonl")):
-        for r in leggi_jsonl(p):
-            viste.setdefault(r["doc_id"], r)
-    righe = sorted(viste.values(), key=lambda r: (r["tipo"], r["emittente"], r["doc_id"]))
+        for r in read_jsonl(p):
+            seen.setdefault(r["doc_id"], r)
+    rows = sorted(seen.values(), key=lambda r: (r["tipo"], r["emittente"], r["doc_id"]))
     (OUT / "manifest.jsonl").write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in righe), encoding="utf-8"
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
     )
-    print(f"manifest.jsonl: {len(righe)} documenti unici")
+    print(f"manifest.jsonl: {len(rows)} unique documents")
     return 0
 
 
-def cmd_rapporto(_: argparse.Namespace) -> int:
-    righe = leggi_jsonl(OUT / "manifest.jsonl") or [
-        r for p in sorted(OUT.glob("manifest.*.jsonl")) for r in leggi_jsonl(p)
+def cmd_report(_: argparse.Namespace) -> int:
+    rows = read_jsonl(OUT / "manifest.jsonl") or [
+        r for p in sorted(OUT.glob("manifest.*.jsonl")) for r in read_jsonl(p)
     ]
-    if not righe:
-        print("nessun documento")
+    if not rows:
+        print("no documents")
         return 1
-    print(f"{len(righe)} documenti, {sum(r['pagine'] for r in righe):,} pagine "
-          f"(~{sum(r['pagine'] for r in righe) * 1290 / 1e6:.1f}M token), "
-          f"{sum(r['pdf_bytes'] for r in righe) / 2**30:.2f} GiB")
-    per = defaultdict(list)
-    for r in righe:
-        per[(r["tipo"], r.get("lingua_rilevata", "?"))].append(r)
-    print("\ntipo / lingua              doc   pagine  tab/pag  graf   senza-indice  segnali>=2")
-    for (t, lg), rs in sorted(per.items()):
+    print(
+        f"{len(rows)} documents, {sum(r['pagine'] for r in rows):,} pages "
+        f"(~{sum(r['pagine'] for r in rows) * 1290 / 1e6:.1f}M tokens), "
+        f"{sum(r['pdf_bytes'] for r in rows) / 2**30:.2f} GiB"
+    )
+    grouped = defaultdict(list)
+    for r in rows:
+        grouped[(r["tipo"], r.get("lingua_rilevata", "?"))].append(r)
+    print("\ntype / lang                doc    pages  tbl/pg  gfx   no-toc    signals>=2")
+    for (t, lg), rs in sorted(grouped.items()):
         tab = [r["tabelle_pagina"] for r in rs if r.get("tabelle_pagina") is not None]
         print(
             f"{t[:18]:18} {lg:3}  {len(rs):6} {sum(r['pagine'] for r in rs):8} "
@@ -310,25 +304,25 @@ def cmd_rapporto(_: argparse.Namespace) -> int:
             f"{sum(r['f_senza_indice'] for r in rs) / len(rs):10.0%} "
             f"{sum(r['n_segnali'] >= 2 for r in rs) / len(rs):10.0%}"
         )
-    emittenti = Counter(r["emittente"] for r in righe)
-    print(f"\nemittenti distinti: {len(emittenti)}; i piu` frequenti: {emittenti.most_common(6)}")
+    issuers = Counter(r["emittente"] for r in rows)
+    print(f"\ndistinct issuers: {len(issuers)}; top: {issuers.most_common(6)}")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("--candidati", help="file jsonl di candidati da scaricare")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--candidates", help="candidates jsonl file to download")
     p.add_argument("--workers", type=int, default=4)
-    p.add_argument("--ritardo", type=float, default=2.0, help="secondi tra due richieste allo stesso host")
-    p.add_argument("--unisci", action="store_true")
-    p.add_argument("--rapporto", action="store_true")
+    p.add_argument("--delay", type=float, default=2.0, help="seconds between requests to same host")
+    p.add_argument("--merge", action="store_true")
+    p.add_argument("--report", action="store_true")
     a = p.parse_args(argv)
-    if a.unisci:
-        return cmd_unisci(a)
-    if a.rapporto:
-        return cmd_rapporto(a)
-    if a.candidati:
-        return cmd_scarica(a)
+    if a.merge:
+        return cmd_merge(a)
+    if a.report:
+        return cmd_report(a)
+    if a.candidates:
+        return cmd_download(a)
     p.print_help()
     return 2
 

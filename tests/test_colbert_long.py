@@ -11,16 +11,16 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from ar.search import colbert_long as CL
-from ar.train import eval_rapida as E
+from cr.search import colbert_long as CL
+from cr.train import fast_eval as E
 
 
-def _fake_corpus(n_docs: int = 3, tokens_per_doc: int = 200) -> E.CorpusDev:
+def _fake_corpus(n_docs: int = 3, tokens_per_doc: int = 200) -> E.DevCorpus:
     doc_ids = [f"doc_{i}" for i in range(n_docs)]
-    limiti = [0]
+    bounds = [0]
     offsets = []
-    esclusi = []
-    testi = {}
+    excluded = []
+    texts = {}
     for i, d in enumerate(doc_ids):
         # 5 chars per token: "w000 "
         words = [f"d{i}w{j:03d}" for j in range(tokens_per_doc)]
@@ -31,24 +31,24 @@ def _fake_corpus(n_docs: int = 3, tokens_per_doc: int = 200) -> E.CorpusDev:
             off.append((pos, pos + len(w)))
             pos += len(w) + 1
         offsets.append(np.asarray(off, dtype=np.int32))
-        esclusi.append(np.zeros(tokens_per_doc, dtype=bool))
-        testi[d] = text
-        limiti.append(limiti[-1] + tokens_per_doc)
-    return E.CorpusDev(
+        excluded.append(np.zeros(tokens_per_doc, dtype=bool))
+        texts[d] = text
+        bounds.append(bounds[-1] + tokens_per_doc)
+    return E.DevCorpus(
         hidden_dir=Path("."),
         doc_ids=doc_ids,
-        limiti=np.asarray(limiti, dtype=np.int64),
+        bounds=np.asarray(bounds, dtype=np.int64),
         offsets=offsets,
-        esclusi=np.concatenate(esclusi),
-        testi=testi,
+        excluded=np.concatenate(excluded),
+        texts=texts,
     )
 
 
-def _fake_store(corpus: E.CorpusDev, dim: int = 32, seed: int = 0) -> CL.TokenDocStore:
+def _fake_store(corpus: E.DevCorpus, dim: int = 32, seed: int = 0) -> CL.TokenDocStore:
     g = torch.Generator().manual_seed(seed)
     doc_vecs, doc_offs, doc_qw, doc_ok = [], [], [], []
     for d in range(len(corpus.doc_ids)):
-        n = int(corpus.limiti[d + 1] - corpus.limiti[d])
+        n = int(corpus.bounds[d + 1] - corpus.bounds[d])
         v = F.normalize(torch.randn((n, dim), generator=g), dim=-1).half()
         doc_vecs.append(v)
         doc_offs.append(corpus.offsets[d].astype(np.int64))
@@ -189,7 +189,7 @@ def test_plaid_chunk_free_index_cpu_roundtrip() -> None:
     q = F.normalize(torch.randn((8, 32), generator=g), dim=-1)
     store.doc_vecs[2][124:132] = q.half()
 
-    tmp = tempfile.mkdtemp(prefix="ar_plaid_test_")
+    tmp = tempfile.mkdtemp(prefix="cr_plaid_test_")
     idx = None
     try:
         idx = CL.PlaidChunkFreeIndex.build(
@@ -245,7 +245,7 @@ def test_rerank_candidates_order_and_tail() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_qwen_prefix_cached_reranker_matches_uncached() -> None:
-    from ar.eval.baselines import chunk_rag
+    from cr.eval.baselines import chunk_rag
 
     try:
         reranker = CL.QwenPrefixCachedRerankerGPU(
@@ -262,7 +262,7 @@ def test_qwen_prefix_cached_reranker_matches_uncached() -> None:
     ]
     cached_scores = reranker.score(q, passages)
     ref_scores = chunk_rag.rerank(
-        q, passages, device="cuda", batch=2, formato_rerank="ufficiale", modello=reranker.mod
+        q, passages, device="cuda", batch=2, rerank_format="official", model=reranker.mod
     )
     max_diff = float(np.max(np.abs(cached_scores - ref_scores)))
     assert max_diff < 1e-2, f"Prefix-cached scores diverged: {cached_scores} vs {ref_scores}"
@@ -271,7 +271,7 @@ def test_qwen_prefix_cached_reranker_matches_uncached() -> None:
 
 
 def test_adc_native_matches_reference():
-    from ar.search import _adc_native as ADC
+    from cr.search import _adc_native as ADC
 
     rng = np.random.default_rng(7)
     C, D, N, Q = 256, 128, 2000, 19  # non-multiple-of-8 Q tests SIMD padding
@@ -417,8 +417,8 @@ def test_plaid_compact_serving_and_dual_probe(tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_triton_maxsim_and_cascade_ops_match_eager():
-    from ar.search._triton_maxsim import tile_max_triton
-    from ar.search._triton_ops import (
+    from cr.search._triton_maxsim import tile_max_triton
+    from cr.search._triton_ops import (
         has_triton_ops,
         triton_cascade_merge,
         triton_qkv_norm_rope_pack,

@@ -1,8 +1,8 @@
-"""Lo scheletro deve rispecchiare docs/01-architettura-e-repository.md.
+"""Repository skeleton must match docs/01-architecture-and-repository.md.
 
-Ogni modulo elencato li` deve esistere ed essere importabile: e` il contratto su cui
-le fasi successive costruiscono. Se un modulo cambia nome, si aggiorna docs/01 nello
-stesso commit (regola 3 della "Definizione di fatto").
+Every module listed there must exist and be importable: it is the contract
+subsequent phases build upon. If a module is renamed, update docs/01 in the
+same commit (rule 3 of the Definition of Done).
 """
 
 from __future__ import annotations
@@ -14,104 +14,142 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Elenco ripreso da docs/01 §Struttura del repository.
-MODULI = [
-    "ar",
-    "ar.types",
-    "ar.config",
-    "ar.model.backbone",
-    "ar.model.attention",
-    "ar.ingest.extract",
-    "ar.ingest.pages",
-    "ar.ingest.sequence",
-    "ar.ingest.windows",
-    "ar.ingest.run",
-    "ar.indexer.head",
-    "ar.indexer.provisional",
-    "ar.index.quant",
-    "ar.index.store",
-    "ar.index.exclude",
-    "ar.search.query",
-    "ar.search.stage1",
-    "ar.search.kernels",
-    "ar.search.candidates",
-    "ar.search.lexical",
-    "ar.search.fusion",
-    "ar.search.stage15",
-    "ar.search.stage2",
-    "ar.search.spans",
-    "ar.search.multihop",
-    "ar.search.retriever",
-    "ar.teacher.qrhead",
-    "ar.teacher.icr",
-    "ar.teacher.labels",
-    "ar.train.data",
-    "ar.train.losses",
-    "ar.train.negatives",
-    "ar.train.loop",
-    "ar.data.synth",
-    "ar.data.splits",
-    "ar.data.corpora",
-    "ar.data.public",
-    "ar.eval.metrics",
-    "ar.eval.bootstrap",
-    "ar.eval.runner",
-    "ar.eval.baselines.bm25",
-    "ar.eval.baselines.chunk_rag",
-    "ar.eval.baselines.late_chunking",
-    "ar.eval.baselines.colbert",
-    "ar.eval.baselines.qrretriever",
+# Modules from src/cr (docs/01 §Repository Structure).
+MODULES = [
+    "cr",
+    "cr.config",
+    "cr.engine",
+    "cr.gpu_guard",
+    "cr.logical_units",
+    "cr.paths",
+    "cr.server",
+    "cr.types",
+    "cr.data",
+    "cr.data.corpora",
+    "cr.data.dedup",
+    "cr.data.luna_filters",
+    "cr.data.p5s_prompt",
+    "cr.data.public",
+    "cr.data.repair",
+    "cr.data.repair_assemble",
+    "cr.data.repair_phases",
+    "cr.data.repair_run",
+    "cr.data.splits",
+    "cr.data.synth",
+    "cr.data.synth_v2",
+    "cr.eval",
+    "cr.eval.baselines",
+    "cr.eval.baselines.bm25",
+    "cr.eval.baselines.chunk_rag",
+    "cr.eval.baselines.colbert",
+    "cr.eval.baselines.late_chunking",
+    "cr.eval.baselines.qrretriever",
+    "cr.eval.bootstrap",
+    "cr.eval.difficulty",
+    "cr.eval.metrics",
+    "cr.eval.oracle",
+    "cr.eval.runner",
+    "cr.index",
+    "cr.index.exclude",
+    "cr.index.quant",
+    "cr.index.store",
+    "cr.indexer",
+    "cr.indexer.head",
+    "cr.indexer.provisional",
+    "cr.ingest",
+    "cr.ingest.extract",
+    "cr.ingest.pages",
+    "cr.ingest.run",
+    "cr.ingest.sequence",
+    "cr.ingest.windows",
+    "cr.model",
+    "cr.model.attention",
+    "cr.model.backbone",
+    "cr.model.deltanet_state",
+    "cr.model.prefill",
+    "cr.search",
+    "cr.search.candidates",
+    "cr.search.colbert_long",
+    "cr.search.doc_router",
+    "cr.search.fusion",
+    "cr.search.kernels",
+    "cr.search.lexical",
+    "cr.search.multihop",
+    "cr.search.peaks",
+    "cr.search.query",
+    "cr.search.reorder",
+    "cr.search.reranker_cpu",
+    "cr.search.retriever",
+    "cr.search.semantic",
+    "cr.search.spans",
+    "cr.search.stage1",
+    "cr.search.stage15",
+    "cr.search.stage2",
+    "cr.search.submodular_decoder",
+    "cr.teacher",
+    "cr.teacher.icr",
+    "cr.teacher.labels",
+    "cr.teacher.qrhead",
+    "cr.train",
+    "cr.train.colbert_distill",
+    "cr.train.data",
+    "cr.train.fast_eval",
+    "cr.train.hidden",
+    "cr.train.loop",
+    "cr.train.losses",
+    "cr.train.negatives",
+    "cr.train.reranker_distill",
 ]
 
-CARTELLE = ["configs", "src/ar", "scripts", "bench", "tests"]
+DIRS = ["configs", "src/cr", "scripts", "bench", "tests"]
 CONFIG_YAML = ["backbone", "indexer", "index", "search", "train", "eval"]
-DOC_GUIDA = [
+GUIDE_DOCS = [
     "docs/README.md",
-    "docs/01-architettura-e-repository.md",
-    "docs/02-formati-dati.md",
-    "docs/03-roadmap-e-sprint.md",
-    "docs/04-protocollo-di-valutazione.md",
-    "docs/05-numeri-di-riferimento.md",
-    "docs/fasi/M0-fondamenta.md",
-    "docs/fasi/M6-multihop-e-stadio2.md",
+    "docs/01-architecture-and-repository.md",
+    "docs/02-data-formats.md",
+    "docs/03-roadmap-and-sprints.md",
+    "docs/04-evaluation-protocol.md",
+    "docs/05-reference-numbers.md",
+    "docs/phases/M0-foundations.md",
+    "docs/phases/M6-multihop-and-stage2.md",
 ]
 
 
-@pytest.mark.parametrize("nome", MODULI)
-def test_modulo_esiste_ed_e_importabile(nome):
-    importlib.import_module(nome)
+@pytest.mark.parametrize("name", MODULES)
+def test_module_exists_and_is_importable(name):
+    importlib.import_module(name)
 
 
-def test_ar_esporta_i_tipi_condivisi():
-    import ar
+def test_cr_exports_shared_types():
+    import cr
 
-    assert ar.__version__
-    for nome in ("Block", "Window", "Result", "QueryEncoding", "GoldSpan", "config"):
-        assert hasattr(ar, nome), nome
-
-
-@pytest.mark.parametrize("cartella", CARTELLE)
-def test_cartelle_del_repository(cartella):
-    assert (ROOT / cartella).is_dir(), cartella
+    assert cr.__version__
+    for name in ("Block", "Window", "Result", "QueryEncoding", "GoldSpan", "config"):
+        assert hasattr(cr, name), name
 
 
-@pytest.mark.parametrize("nome", CONFIG_YAML)
-def test_config_un_file_per_area(nome):
-    assert (ROOT / "configs" / f"{nome}.yaml").is_file(), nome
+@pytest.mark.parametrize("directory", DIRS)
+def test_repository_directories(directory):
+    assert (ROOT / directory).is_dir(), directory
 
 
-@pytest.mark.parametrize("percorso", DOC_GUIDA)
-def test_documentazione_di_riferimento_persiste(percorso):
-    assert (ROOT / percorso).is_file(), (
-        f"{percorso} manca: la guida di implementazione e` il contratto dei moduli"
+@pytest.mark.parametrize("name", CONFIG_YAML)
+def test_config_one_file_per_area(name):
+    assert (ROOT / "configs" / f"{name}.yaml").is_file(), name
+
+
+@pytest.mark.parametrize("path", GUIDE_DOCS)
+def test_reference_documentation_exists(path):
+    assert (ROOT / path).is_file(), (
+        f"{path} is missing: the implementation guide is the module contract"
     )
 
 
-def test_le_directory_dei_run_non_sono_versionate():
-    """data/, index/ e runs/ sono in .gitignore (docs/01 §Struttura)."""
+def test_run_directories_are_not_tracked():
+    """data/, index/, and runs/ are in .gitignore (docs/01 §Structure)."""
     gitignore = (ROOT / ".gitignore").read_text("utf-8").split()
-    # ancorate alla radice: ``data/`` senza barra iniziale nasconderebbe anche ``src/ar/data/``
-    # (e ``index/`` anche ``src/ar/index/``), e quei pacchetti non finirebbero mai nel repository
-    for voce in ("data/", "index/", "runs/"):
-        assert "/" + voce in gitignore, voce
-        assert voce not in gitignore, f"{voce} va ancorata: /{voce}"
+    # Root-anchored: ``data/`` without leading slash would also hide ``src/cr/data/``
+    # (and ``index/`` would hide ``src/cr/index/``), keeping those packages out of git.
+    for entry in ("data/", "index/", "runs/"):
+        assert "/" + entry in gitignore, entry
+        assert entry not in gitignore, f"{entry} must be root-anchored: /{entry}"

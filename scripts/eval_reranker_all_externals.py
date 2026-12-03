@@ -28,9 +28,9 @@ import torch
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
-sys.path.insert(0, str(RADICE / "scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 LEGAL_SOURCES = ("privacy_qa", "contractnli", "qasper", "maud", "cuad")
 NONLEGAL_SOURCES = ("covid_qa", "techqa", "repliqa", "tydiqa_en", "tydiqa_multi")
@@ -83,15 +83,15 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
 def _source_paths(src: str) -> tuple[Path, Path, Path, Path]:
     """Return (pool_jsonl, s1_json, s1_jsonl, rag_rr_jsonl) for a legal or non-legal source."""
     if src in LEGAL_SOURCES:
-        base = RADICE / "runs" / "2026-11-30-phase-a-esterni" / src
-        rag = RADICE / "runs" / "2026-11-30-esterni-rag-sota" / src
+        base = ROOT / "runs" / "2026-11-30-phase-a-esterni" / src
+        rag = ROOT / "runs" / "2026-11-30-esterni-rag-sota" / src
         return (
             base / "b1_phase_a_pools.jsonl",
             base / "B1_PhaseA_cpu.json",
             base / "B1_PhaseA_cpu.jsonl",
             rag / "RAG_Hybrid_Rerank06B.jsonl",
         )
-    base = RADICE / "runs" / "2026-11-30-nonlegali-vs-rag" / src
+    base = ROOT / "runs" / "2026-11-30-nonlegali-vs-rag" / src
     return (
         base / "ours_phase_a_pools.jsonl",
         base / "Ours_PhaseA_CPU.json",
@@ -101,10 +101,10 @@ def _source_paths(src: str) -> tuple[Path, Path, Path, Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    import ar
-    import esterni_colbert as EC
-    from ar.search import colbert_long as CL
-    from ar.search.reranker_cpu import (
+    import cr
+    import eval_colbert_externals as EC
+    from cr.search import colbert_long as CL
+    from cr.search.reranker_cpu import (
         OnnxCrossEncoderReranker,
         RerankerFusionConfig,
         TorchCrossEncoderReranker,
@@ -117,14 +117,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--ckpt-dir",
         type=Path,
-        default=RADICE / "runs" / "2026-11-30-train-reranker-cpu" / "winner_reranker_ckpt",
+        default=ROOT / "runs" / "2026-11-30-train-reranker-cpu" / "winner_reranker_ckpt",
     )
     p.add_argument(
         "--calib-report",
         type=Path,
-        default=RADICE / "runs" / "2026-11-30-train-reranker-cpu" / "wise_ft_and_dev1_report.json",
+        default=ROOT / "runs" / "2026-11-30-train-reranker-cpu" / "wise_ft_and_dev1_report.json",
     )
-    p.add_argument("--out-dir", type=Path, default=RADICE / "runs" / "2026-11-30-phase-b-reranker-eval")
+    p.add_argument("--out-dir", type=Path, default=ROOT / "runs" / "2026-11-30-phase-b-reranker-eval")
     p.add_argument("--top-k", type=int, default=None)
     p.add_argument("--s1-weight", type=float, default=None)
     p.add_argument("--sources", type=str, default=",".join(LEGAL_SOURCES + NONLEGAL_SOURCES))
@@ -148,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     fusion_cfg = RerankerFusionConfig(top_k=locked_k, s1_weight=locked_w, overlap_defer_frac=0.70)
     print(f"[eval] Using dev1-locked fusion config: top_k={locked_k}, s1_weight={locked_w}", flush=True)
 
-    cfg = ar.config.load(RADICE / "configs", verbose=False)
+    cfg = cr.config.load(ROOT / "configs", verbose=False)
     qwen_tok = AutoTokenizer.from_pretrained(
         cfg.backbone.model, revision=cfg.backbone.revision, local_files_only=True
     )
@@ -171,8 +171,8 @@ def main(argv: list[str] | None = None) -> int:
         res_jsonl = src_out / "Ours_PhaseB_CPU_Rerank.jsonl"
 
         print(f"\n========== [{src}] Opt-in Distilled Reranker Eval ==========", flush=True)
-        corpus, items, est = EC._load_external_corpus(src, qwen_tok)
-        layouts = CL.load_doc_layouts(corpus, est)
+        corpus, items, extracted_dir = EC._load_external_corpus(src, qwen_tok)
+        layouts = CL.load_doc_layouts(corpus, extracted_dir)
         doc_headers = build_doc_headers_cache(corpus, max_chars=240)
         pools_map = {r["qid"]: r["wins"] for r in _load_jsonl(pool_p)}
         s1_meta = json.loads(s1_json_p.read_text("utf-8"))["meta"]
@@ -257,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
         res_json.write_text(json.dumps(summ, indent=2), encoding="utf-8")
         all_out[src] = summ
 
-        v2k = summ["metriche"]["recall_token_primo@2K"][0]
+        v2k = (summ.get("metrics") or summ["metriche"])["recall_token_primo@2K"][0]
         print(
             f"  [{src:12s}] PhaseB_2K={v2k:5.2f}% | vs S1: {p_vs_s1['delta']:+5.2f} [{p_vs_s1['ci95_lo']:+.2f};{p_vs_s1['ci95_hi']:+.2f}] | "
             f"vs RAG+RR06: {p_vs_rag.get('delta', 0):+5.2f} | rr_CPU_INT8={rr_cpu_p50:5.1f}ms (tot={meta['total_cpu_p50_ms']}ms) | "
@@ -273,15 +273,31 @@ def main(argv: list[str] | None = None) -> int:
     leg5 = [s for s in LEGAL_SOURCES if s in all_out]
     nonleg5 = [s for s in NONLEGAL_SOURCES if s in all_out]
 
-    def _m(ss):
-        return round(float(np.mean([all_out[s]["metriche"]["recall_token_primo@2K"][0] for s in ss])), 2) if ss else 0.0
+    def _mean_2k(sources_subset: list[str]) -> float:
+        return (
+            round(
+                float(
+                    np.mean(
+                        [
+                            (all_out[s].get("metrics") or all_out[s]["metriche"])[
+                                "recall_token_primo@2K"
+                            ][0]
+                            for s in sources_subset
+                        ]
+                    )
+                ),
+                2,
+            )
+            if sources_subset
+            else 0.0
+        )
 
     final = {
         "locked_config": {"top_k": locked_k, "s1_weight": locked_w},
-        "macro4_legal_2k": _m(leg4),
-        "macro5_legal_sci_2k": _m(leg5),
-        "macro5_nonlegal_2k": _m(nonleg5),
-        "macro10_all_2k": _m(leg5 + nonleg5),
+        "macro4_legal_2k": _mean_2k(leg4),
+        "macro5_legal_sci_2k": _mean_2k(leg5),
+        "macro5_nonlegal_2k": _mean_2k(nonleg5),
+        "macro10_all_2k": _mean_2k(leg5 + nonleg5),
         "sources": all_out,
     }
     (args.out_dir / "SUMMARY.json").write_text(json.dumps(final, indent=2), encoding="utf-8")

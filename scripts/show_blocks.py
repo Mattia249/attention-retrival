@@ -1,16 +1,16 @@
 #!/usr/bin/env python
-"""Render di una pagina con i riquadri dei blocchi (controllo visivo di M0-S1-T3).
+"""Render PDF pages with block bounding boxes overlaid (visual check for M0-S1-T3).
 
-docs/01 §``ar.ingest``: ``scripts/show_blocks.py`` renderizza una pagina con i
-riquadri dei blocchi, per il controllo visivo.
+docs/01 §``cr.ingest``: ``scripts/show_blocks.py`` renders a page with block bounding
+boxes for visual inspection.
 
-Uso::
+Usage::
 
     python scripts/show_blocks.py data/raw/wikipedia/it/Sole.pdf --page 0
     python scripts/show_blocks.py data/raw/wikipedia/en/Solar_System.pdf --all
-    python scripts/show_blocks.py <pdf> --page 3 --testo   # incolla anche il testo del blocco
+    python scripts/show_blocks.py <pdf> --page 3 --text   # also draw block text snippet
 
-Scrive ``runs/<data>-show-blocks/<slug>-p<n>.png``.
+Writes ``runs/<date>-show-blocks/<slug>-p<n>.png``.
 """
 
 from __future__ import annotations
@@ -28,10 +28,10 @@ for _p in (ROOT / "src", ROOT / "scripts"):
         sys.path.insert(0, str(_p))
 
 import new_run  # noqa: E402
-from ar.ingest.extract import PyMuPdfLayout, extract_pdf  # noqa: E402
+from cr.ingest.extract import PyMuPdfLayout, extract_pdf  # noqa: E402
 
-# colore per tipo di blocco (RGB 0-1)
-COLORI = {
+# Color per block type (RGB 0-1)
+COLORS = {
     "text": (0.1, 0.4, 0.9),
     "heading": (0.9, 0.1, 0.1),
     "caption": (0.9, 0.6, 0.0),
@@ -47,19 +47,19 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("pdf")
-    p.add_argument("--page", type=int, default=0, help="pagina (0-based)")
-    p.add_argument("--all", action="store_true", help="tutte le pagine")
-    p.add_argument("--testo", action="store_true", help="scrive il testo di ogni riquadro")
+    p.add_argument("--page", type=int, default=0, help="page index (0-based)")
+    p.add_argument("--all", action="store_true", help="render all pages")
+    p.add_argument("--text", action="store_true", help="draw text snippet inside each box")
     p.add_argument("--dpi", type=int, default=110)
     p.add_argument("--runs-dir", default=str(ROOT / "runs"))
-    p.add_argument("--out", default=None, help="cartella di output (default: record del run)")
+    p.add_argument("--out", default=None, help="output directory (default: run record)")
     a = p.parse_args(argv)
 
     import pymupdf
 
     pdf = Path(a.pdf)
     if not pdf.is_file():
-        print(f"PDF non trovato: {pdf}", file=sys.stderr)
+        print(f"PDF not found: {pdf}", file=sys.stderr)
         return 2
 
     out_dir = Path(a.out) if a.out else new_run.create_run("show-blocks", runs_dir=a.runs_dir)
@@ -71,27 +71,27 @@ def main(argv: list[str] | None = None) -> int:
     for b in doc.blocks:
         by_page.setdefault(b.page, []).append(b)
 
-    f = pymupdf.open(pdf)
-    pagine = range(f.page_count) if a.all else [a.page]
-    scritti: list[Path] = []
-    for n in pagine:
-        if n < 0 or n >= f.page_count:
+    pdf_doc = pymupdf.open(pdf)
+    pages = range(pdf_doc.page_count) if a.all else [a.page]
+    written: list[Path] = []
+    for n in pages:
+        if n < 0 or n >= pdf_doc.page_count:
             continue
-        page = f[n]
+        page = pdf_doc[n]
         for b in by_page.get(n, []):
-            colore = pymupdf.sRGB(*(int(c * 255) for c in COLORI.get(b.type, (0.5, 0.5, 0.5))))
-            page.draw_rect(pymupdf.Rect(b.bbox), color=colore, width=1.2)
-            etichetta = f"#{b.block_id} {b.type}"
-            if a.testo and b.type not in ("figure", "table"):
-                etichetta += " | " + doc.text[b.char_start : b.char_end][:60].replace("\n", " ")
-            page.insert_text((b.bbox[0], max(8, b.bbox[1] - 2)), etichetta, fontsize=7, color=colore)
+            color = pymupdf.sRGB(*(int(c * 255) for c in COLORS.get(b.type, (0.5, 0.5, 0.5))))
+            page.draw_rect(pymupdf.Rect(b.bbox), color=color, width=1.2)
+            label = f"#{b.block_id} {b.type}"
+            if a.text and b.type not in ("figure", "table"):
+                label += " | " + doc.text[b.char_start : b.char_end][:60].replace("\n", " ")
+            page.insert_text((b.bbox[0], max(8, b.bbox[1] - 2)), label, fontsize=7, color=color)
         png = out_dir / f"{pdf.stem}-p{n:03d}.png"
         page.get_pixmap(dpi=a.dpi).save(str(png))
-        scritti.append(png)
-        print(f"{png} ({len(by_page.get(n, []))} blocchi)")
-    f.close()
-    print(f"cartella: {out_dir}")
-    return 0 if scritti else 1
+        written.append(png)
+        print(f"{png} ({len(by_page.get(n, []))} blocks)")
+    pdf_doc.close()
+    print(f"output dir: {out_dir}")
+    return 0 if written else 1
 
 
 if __name__ == "__main__":

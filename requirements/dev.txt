@@ -1,4 +1,4 @@
-# Attrezzo di sviluppo: pytest, hypothesis (test basati su proprieta`), ruff.
+# Development tools: pytest, hypothesis (property-based testing), ruff.
 -r base.txt
 pytest>=8
 hypothesis>=6.100

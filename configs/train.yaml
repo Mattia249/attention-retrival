@@ -1,27 +1,27 @@
-# Training dell'indexer (ar/train/, M3). Backbone congelato: ~2,3M parametri (docs/05 §7).
-# I valori marcati "provvisorio" non sono nel piano: scelti per procedere, si chiudono in M3.
+# Indexer training (cr/train/, M3). Frozen backbone: ~2.3M parameters (docs/05 §7).
+# Values marked "provisional" are not in the plan: chosen to proceed, finalized in M3.
 
 loss: infonce_kl            # 05 §1: InfoNCE + lambda * KL
-lambda_kl: 1.0              # provvisorio: lambda da tarare
-optimizer: adamw            # provvisorio
-lr: 3.0e-4                  # provvisorio
-weight_decay: 0.01          # provvisorio
-epochs: 3                   # provvisorio (~8 h/epoca sulla 3090, docs/05 §7)
+lambda_kl: 1.0              # provisional: lambda to tune
+optimizer: adamw            # provisional
+lr: 3.0e-4                  # provisional
+weight_decay: 0.01          # provisional
+epochs: 3                   # provisional (~8 h/epoch on 3090, docs/05 §7)
 seed: 0
 
 teacher:
-  topk: 512                 # 05 §1: 512 punteggi + massa residua
+  topk: 512                 # 05 §1: 512 scores + residual mass
   length_mix: {short: 0.60, medium: 0.25, long: 0.15}   # 60% 8K, 25% 32K, 15% >=128K
   length_tokens: {short: 8192, medium: 32768, long: 131072}
-  calibrated_mass_min: 0.2  # provvisorio: sotto soglia si applica la miscela
-  mixed_ratio: 0.10         # miscela 90/10 con il punteggio grezzo
-  head_selection: 16        # provvisorio: k di select_heads, M1-S4-T3
+  calibrated_mass_min: 0.2  # provisional: below threshold applies mixture
+  mixed_ratio: 0.10         # 90/10 mixture with raw score
+  head_selection: 16        # provisional: k for select_heads, M1-S4-T3
 
 negatives:
-  from_stage1: 4            # provvisorio: negativi difficili dello stadio 1 (M3-S11-T2)
-  min_document_gap: 1       # provvisorio: solo da documenti diversi
+  from_stage1: 4            # provisional: hard negatives from stage 1 (M3-S11-T2)
+  min_document_gap: 1       # provisional: only from different documents
 
 synth:
-  target_pairs: 200000      # docs/05 §7: 50-200K coppie sintetiche
+  target_pairs: 200000      # docs/05 §7: 50-200K synthetic pairs
   min_pairs: 50000
-  ngram_overlap_max: 0.5    # provvisorio: scarta domande che copiano il testo
+  ngram_overlap_max: 0.5    # provisional: reject questions that copy text

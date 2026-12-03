@@ -1,9 +1,9 @@
-# Torch con wheel CUDA. Installare con il backend di uv (consigliato):
+# PyTorch with CUDA wheels. Install with the uv backend (recommended):
 #
 #   uv pip install --torch-backend=cu128 -r requirements/torch-cu128.txt
 #
-# La scheda e` una RTX 3090 (sm_86): i wheel cu121/cu124/cu126/cu128 la coprono.
-# docs/01 chiede torch CUDA 12.x. V4, V5, V6, V7 (kernel Gated DeltaNet,
-# FlashAttention 2, torch._int_mm, Triton int8) sono DA VERIFICARE su questa macchina.
+# Target GPU is an RTX 3090 (sm_86): cu121/cu124/cu126/cu128 wheels cover it.
+# docs/01 requires CUDA 12.x torch. V4, V5, V6, V7 (Gated DeltaNet kernels,
+# FlashAttention 2, torch._int_mm, Triton int8) are TO BE VERIFIED on this machine.
 
 torch

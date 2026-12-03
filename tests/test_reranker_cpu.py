@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from ar.search.reranker_cpu import (
+from cr.search.reranker_cpu import (
     RerankerFusionConfig,
     _overlap_aware_order_2k,
     rerank_candidates_fused,
@@ -31,8 +31,8 @@ def _mock_corpus():
     offs_arr = np.asarray(offs, dtype=np.int64)
     return SimpleNamespace(
         doc_ids=["d0", "d1"],
-        testi={"d0": txt, "d1": txt},
-        limiti=np.asarray([0, 600, 1200], dtype=np.int64),
+        texts={"d0": txt, "d1": txt},
+        bounds=np.asarray([0, 600, 1200], dtype=np.int64),
         offsets=[offs_arr, offs_arr],
     )
 
@@ -50,7 +50,7 @@ def test_overlap_aware_2k_defers_redundant_windows():
     scores = np.asarray([3.0, 2.9, 1.5], dtype=np.float64)
     ordered = _overlap_aware_order_2k(wins, scores, budget_tokens=2048, overlap_defer_frac=0.70, len_penalty=0.0)
     assert ordered[0] == (0, 10, 130)
-    # Distinct window MUST be chosen before the >90%-overlapping duplicate!
+    # Distinct window MUST be chosen before the >90%-overlapping duplicate
     assert ordered[1] == (0, 300, 420)
     assert ordered[2] == (0, 15, 135)
 
@@ -65,7 +65,7 @@ def test_s1_s2_fusion_preserves_stage1_when_s2_is_flat_and_promotes_strong_s2_hi
     )
     assert out[0] == (1, 610, 710)
 
-    # Case 2: S2 is nearly tied between cand[0] (rank 0) and cand[3] (rank 3) -> S1 breaks tie cleanly!
+    # Case 2: S2 is nearly tied between cand[0] (rank 0) and cand[3] (rank 3) -> S1 breaks tie cleanly
     out2 = rerank_candidates_fused(
         "q", cands, corpus, _DummyScorer([1.0, 0.0, 0.0, 1.05]), cfg=cfg, attach_table_headers=False
     )

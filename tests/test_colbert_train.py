@@ -5,15 +5,14 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-import numpy as np
 import pytest
 import torch
 import torch.nn as nn
 
-from ar.search import colbert_long as CL
-from ar.train import colbert_distill as CD
+from cr.search import colbert_long as CL
+from cr.train import colbert_distill as CD
 
-RADICE = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_verify_zero_leakage_rejects_dev_test_and_shared_groups():
@@ -36,11 +35,11 @@ def test_verify_zero_leakage_rejects_dev_test_and_shared_groups():
 
 
 def test_assemble_train_queries_zero_leakage_and_holdout():
-    splits_csv = RADICE / "data" / "splits" / "documents.csv"
+    splits_csv = ROOT / "data" / "splits" / "documents.csv"
     if not splits_csv.is_file():
         pytest.skip("Repository data/splits/documents.csv not present")
     train_q, unseen_q, report = CD.assemble_train_queries(
-        RADICE, include_p4t=True, include_p3=True, holdout_unseen_q=500, seed=42
+        ROOT, include_p4t=True, include_p3=True, holdout_unseen_q=500, seed=42
     )
     assert report["train"]["dev_test_doc_overlap"] == 0
     assert report["train"]["dev_test_group_overlap"] == 0
@@ -52,7 +51,11 @@ def test_assemble_train_queries_zero_leakage_and_holdout():
 
 
 def test_extract_gold_passage_covers_gold_and_header():
-    text = ("Introductory filler text. " * 40) + "HeaderColA | HeaderColB\nRowTarget | 42.5M EUR\n" + ("Trailing filler text. " * 40)
+    text = (
+        ("Introductory filler text. " * 40)
+        + "HeaderColA | HeaderColB\nRowTarget | 42.5M EUR\n"
+        + ("Trailing filler text. " * 40)
+    )
     hdr_s = text.index("HeaderColA")
     hdr_e = hdr_s + len("HeaderColA | HeaderColB")
     ans_s = text.index("RowTarget")
@@ -164,7 +167,7 @@ def test_mlateon_collator_prefix_mask_and_export_reload_cpu(tmp_path):
     loss.backward()
     opt.step()
 
-    # Export merged checkpoint and verify ColBERTLongEncoder loads it with identical embeddings!
+    # Export merged checkpoint and verify ColBERTLongEncoder loads it with identical embeddings
     ckpt_dir = model.export_colbert_checkpoint(tmp_path / "mlateon_ckpt")
     model.eval()
     with torch.no_grad():

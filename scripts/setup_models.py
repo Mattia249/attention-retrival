@@ -24,12 +24,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
-sys.path.insert(0, str(RADICE / "scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
-ADAPTERS_DIR = RADICE / "models" / "adapters"
-BUILT_DIR = RADICE / "models" / "built"
+ADAPTERS_DIR = ROOT / "models" / "adapters"
+BUILT_DIR = ROOT / "models" / "built"
 
 
 def _sha256(path: Path) -> str:
@@ -83,7 +83,7 @@ def build_colbert_model(
         )
         return out_dir
 
-    from ar.train.colbert_distill import export_wise_ft_checkpoint
+    from cr.train.colbert_distill import export_wise_ft_checkpoint
 
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -165,7 +165,7 @@ def build_reranker_model(
         )
         return out_dir
 
-    from ar.train.reranker_distill import export_reranker_onnx_int8, export_wise_ft_reranker
+    from cr.train.reranker_distill import export_reranker_onnx_int8, export_wise_ft_reranker
 
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -208,8 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         raise FileNotFoundError(f"Missing adapters manifest: {manifest_p}")
     manifest = json.loads(manifest_p.read_text("utf-8"))
 
-    reuse_col = None if args.no_reuse_runs else (RADICE / "runs" / "2026-11-29-train-definitivo" / "winner_ckpt")
-    reuse_rr = None if args.no_reuse_runs else (RADICE / "runs" / "2026-11-30-train-reranker-cpu" / "winner_reranker_ckpt")
+    reuse_col = None if args.no_reuse_runs else (ROOT / "runs" / "2026-11-29-train-definitivo" / "winner_ckpt")
+    reuse_rr = None if args.no_reuse_runs else (ROOT / "runs" / "2026-11-30-train-reranker-cpu" / "winner_reranker_ckpt")
 
     if args.only in ("all", "colbert"):
         build_colbert_model(

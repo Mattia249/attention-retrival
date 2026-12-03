@@ -1,4 +1,4 @@
-"""Index PDF, Markdown, HTML, and plain-text documents into a persistent Attention-Retrieval KB.
+"""Index PDF, Markdown, HTML, and plain-text documents into a persistent Chunkless-Retrieval KB.
 
 Examples:
     python scripts/index_docs.py --input ./my_pdfs --kb ./kb
@@ -13,10 +13,10 @@ import json
 import sys
 from pathlib import Path
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
-from ar.engine import DocumentRetrievalEngine  # noqa: E402
+from cr.engine import DocumentRetrievalEngine  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:

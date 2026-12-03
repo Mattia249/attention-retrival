@@ -1,24 +1,25 @@
 #!/usr/bin/env python
-"""Finestra Strata: benchmark, dev_synth e controllo di risposta, da lanciare staccata (M0-S3-T2).
+"""Strata detached runner: benchmark, dev_synth, and spot-check judge (M0-S3-T2).
 
-Fa tutto da sola, senza nessuno che guardi (e senza consumare token di sessione):
+Runs unattended without consuming interactive session tokens:
 
-1. controlli: dati pronti (split, testo estratto), WSL spenta (``wsl --shutdown``), GPU libera,
-   porta 8080 libera. Se qualcosa non va, esce senza avviare nulla (``esito: abortito``);
-2. tiene sveglio il PC (``SetThreadExecutionState``) e avvia il server Strata (come
-   ``run-swift-iq3_s.bat``, ma senza ``--open`` né ``pause``, che bloccherebbero una finestra nascosta);
-3. attende ``/health`` con ``loaded`` fino a ``--attesa-avvio-min``;
-4. benchmark: decodifica (token/s) e prefill a ~4K/16K/32K token;
-5. dev_synth: domande sui documenti ``dev`` fino a ``--obiettivo`` o a ``--budget-ore``;
-6. controllo di risposta su un campione (la domanda trova la propria citazione? è autosufficiente?);
-7. ferma il server che ha avviato, verifica che la GPU si liberi, scrive ``<run>.DONE.json``.
+1. Preflight checks: data ready (splits, extracted text), WSL shut down (``wsl --shutdown``),
+   GPU free, port 8080 free. Aborts cleanly if any check fails (``outcome: aborted``);
+2. Keeps PC awake (``SetThreadExecutionState``) and starts the Strata server (matching
+   ``run-swift-iq3_s.bat``, without ``--open`` or ``pause`` which would block a hidden window);
+3. Polls ``/health`` for ``loaded`` up to ``--startup-wait-min``;
+4. Benchmark: decode speed (tok/s) and prefill at ~4K/16K/32K tokens;
+5. ``dev_synth``: generate questions over ``dev`` documents up to ``--target`` or ``--budget-hours``;
+6. Spot-check judge on a sample (does the question find its quote? is it standalone?);
+7. Stops the server it started, verifies the GPU clears, and writes ``<run>.DONE.json``.
 
-Non fa la generazione grande (50-200K domande): prima serve il giudizio su ~50 domande
-(>= 70% buone) e il G1. Stato in ``data/synth/<run>.stato.json``, log in ``<run>.log``.
+Does not run bulk training generation (50-200K questions): that waits for the manual/LLM
+review on ~50 dev questions (>= 70% good) and Gate G1. Status lives in
+``data/synth/<run>.stato.json``, log in ``<run>.log``.
 
-Uso (lo lancia ``scripts/avvia_strata_dataset.ps1``)::
+Usage (typically invoked via ``scripts/launch_strata_dataset.ps1``)::
 
-    python scripts/strata_dataset.py --solo-controlli       # niente server, solo verifiche
+    python scripts/strata_dataset.py --checks-only       # no server, preflight checks only
     python scripts/strata_dataset.py --run dev-2026-11-24
 """
 
@@ -47,95 +48,94 @@ for _p in (ROOT / "src", ROOT / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from ar import gpu_guard  # noqa: E402
-from ar.data import synth  # noqa: E402
+from cr import gpu_guard  # noqa: E402
+from cr.data import synth  # noqa: E402
 
 MANIFEST = ROOT / "data" / "raw" / "corpus" / "manifest.jsonl"
-DOCUMENTI = ROOT / "data" / "splits" / "documents.csv"
-ESTRATTI = ROOT / "data" / "extracted"
-OUT = ROOT / "data" / "synth"
-STRATA = Path(r"C:\Users\Matti\Desktop\Strata")
+DOCUMENTS_CSV = ROOT / "data" / "splits" / "documents.csv"
+EXTRACTED_DIR = ROOT / "data" / "extracted"
+OUT_DIR = ROOT / "data" / "synth"
+STRATA_DIR = Path(r"C:\Users\Matti\Desktop\Strata")
 ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
 log = logging.getLogger("strata_dataset")
 
 
-def adesso() -> str:
+def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-class Stato:
-    """File di stato leggibile da fuori, riscritto a ogni passo."""
+class StatusTracker:
+    """Externally readable status file updated atomically at each phase."""
 
     def __init__(self, path: Path):
         self.path = path
-        self.d: dict = {"inizio": adesso(), "fase": "avvio", "esito": "in corso"}
+        self.data: dict = {"started": now_iso(), "phase": "starting", "outcome": "running"}
 
     def set(self, **kw) -> None:
-        self.d.update(kw, aggiornato=adesso())
+        self.data.update(kw, updated=now_iso())
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.d, indent=2, ensure_ascii=False) + "\n", "utf-8")
+        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False) + "\n", "utf-8")
         os.replace(tmp, self.path)
 
 
 # ----------------------------------------------------------------------------------
-# dati
+# Data loading
 # ----------------------------------------------------------------------------------
 
 
-def carica_documenti(
-    split: str, massimo: int | None = None
-) -> tuple[list[synth.DocumentoSintesi], list[str]]:
+def load_documents(split: str, limit: int | None = None) -> tuple[list[synth.SynthDoc], list[str]]:
     manifest = {}
     for r in MANIFEST.read_text("utf-8").splitlines():
         if r.strip():
             d = json.loads(r)
             manifest.setdefault(d["doc_id"], d)
-    righe = [
+    rows = [
         r
-        for r in csv.DictReader(DOCUMENTI.open(encoding="utf-8", newline=""))
+        for r in csv.DictReader(DOCUMENTS_CSV.open(encoding="utf-8", newline=""))
         if r["split"] == split and r["ruolo"] == "principale"
     ]
-    docs, mancanti = [], []
-    for r in righe:
-        cart = ESTRATTI / r["doc_id"]
-        f = cart / "text.txt"
+    docs, missing = [], []
+    for r in rows:
+        doc_dir = EXTRACTED_DIR / r["doc_id"]
+        f = doc_dir / "text.txt"
         if not f.is_file():
-            mancanti.append(r["doc_id"])
+            missing.append(r["doc_id"])
             continue
         m = manifest.get(r["doc_id"], {})
         docs.append(
-            synth.DocumentoSintesi(
+            synth.SynthDoc(
                 doc_id=r["doc_id"],
-                testo=f.read_text("utf-8"),
+                text=f.read_text("utf-8"),
+                # Preserve Italian keys inside meta for cr.data.synth prompt/filter compatibility
                 meta={
-                    "emittente": m.get("emittente"),
-                    "titolo": m.get("titolo"),
-                    "anno": m.get("anno"),
-                    "tipo": m.get("tipo"),
+                    "emittente": m.get("emittente") or m.get("issuer"),
+                    "titolo": m.get("titolo") or m.get("title"),
+                    "anno": m.get("anno") if "anno" in m else m.get("year"),
+                    "tipo": m.get("tipo") or m.get("type"),
                 },
-                lingua=r["lingua"],
-                righe_tabella=synth.righe_di_tabella(cart),
-                intestazioni=synth.intestazioni_di_tabella(cart),
+                lang=r["lingua"],
+                table_rows=synth.table_rows(doc_dir),
+                headers=synth.table_headers(doc_dir),
                 split=split,
-                cartella=cart,
+                directory=doc_dir,
             )
         )
-    if massimo:
-        docs = docs[:massimo]
-    return docs, mancanti
+    if limit:
+        docs = docs[:limit]
+    return docs, missing
 
 
 # ----------------------------------------------------------------------------------
-# sistema
+# System / process helpers
 # ----------------------------------------------------------------------------------
 
 
-def in_un_job() -> bool | None:
-    """``True`` se questo processo sta in un job object di Windows.
+def in_job_object() -> bool | None:
+    """``True`` if this process belongs to a Windows job object.
 
-    Un job con KILL_ON_JOB_CLOSE uccide il processo quando chi l'ha creato muore. Il
-    ``python.exe`` di un venv di uv è un lanciatore che ne crea uno attorno all'interprete vero:
-    per questo ``avvia_strata_dataset.ps1`` lancia l'interprete base, non quello del venv.
+    A job with ``KILL_ON_JOB_CLOSE`` kills child processes when the launcher exits.
+    ``uv``'s venv ``python.exe`` wraps the base interpreter in such a job, which is why
+    ``launch_strata_dataset.ps1`` launches the base interpreter directly.
     """
     if not sys.platform.startswith("win"):
         return None
@@ -150,14 +150,14 @@ def in_un_job() -> bool | None:
             ctypes.POINTER(wintypes.BOOL),
         ]
         k.IsProcessInJob.restype = wintypes.BOOL
-        dentro = wintypes.BOOL(0)
-        ok = k.IsProcessInJob(k.GetCurrentProcess(), None, ctypes.byref(dentro))
-        return bool(dentro.value) if ok else None
+        inside = wintypes.BOOL(0)
+        ok = k.IsProcessInJob(k.GetCurrentProcess(), None, ctypes.byref(inside))
+        return bool(inside.value) if ok else None
     except (OSError, AttributeError):
         return None
 
 
-def spegni_wsl() -> None:
+def shutdown_wsl() -> None:
     try:
         subprocess.run(["wsl", "--shutdown"], capture_output=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError) as e:
@@ -165,22 +165,22 @@ def spegni_wsl() -> None:
     time.sleep(5)
 
 
-def tieni_sveglio(attivo: bool) -> None:
-    """Il PC non va in sospensione finché questo thread (il principale) vive."""
+def keep_awake(active: bool) -> None:
+    """Prevent Windows sleep while this main thread remains alive."""
     if not sys.platform.startswith("win"):
         return
     fn = ctypes.windll.kernel32.SetThreadExecutionState
     fn.argtypes = [ctypes.c_uint32]
     fn.restype = ctypes.c_uint32
-    fn(ES_CONTINUOUS | ES_SYSTEM_REQUIRED if attivo else ES_CONTINUOUS)
+    fn(ES_CONTINUOUS | ES_SYSTEM_REQUIRED if active else ES_CONTINUOUS)
 
 
-def avvia_server(
-    strata: Path, config: Path, porta: int, log_path: Path, comando: list[str] | None = None
+def start_server(
+    strata: Path, config: Path, port: int, log_path: Path, command: list[str] | None = None
 ) -> subprocess.Popen:
-    """Come ``run-swift-iq3_s.bat`` (senza ``--open``); ``comando`` serve solo ai test con un server finto."""
+    """Launch Strata server (like ``run-swift-iq3_s.bat`` without ``--open``); ``command`` is for tests."""
     py = strata / ".venv" / "Scripts" / "python.exe"
-    cmd = comando or [
+    cmd = command or [
         str(py),
         str(strata / "serve" / "server.py"),
         "--engine",
@@ -188,7 +188,7 @@ def avvia_server(
         "--config",
         str(config),
         "--port",
-        str(porta),
+        str(port),
     ]
     env = {**os.environ, "PYTHONUTF8": "1"}
     out = log_path.open("ab")
@@ -197,38 +197,38 @@ def avvia_server(
         if sys.platform.startswith("win")
         else 0
     )
-    log.info("avvio server: %s", " ".join(cmd))
+    log.info("starting server: %s", " ".join(cmd))
     return subprocess.Popen(
         cmd, cwd=str(strata), env=env, stdout=out, stderr=subprocess.STDOUT, creationflags=flags
     )
 
 
-def attendi_pronto(cli: synth.ClientStrata, proc: subprocess.Popen, minuti: float) -> bool:
-    """Attende ``/health`` con il modello caricato.
+def wait_until_ready(cli: synth.ClientStrata, proc: subprocess.Popen, minutes: float) -> bool:
+    """Wait for ``/health`` with the model loaded.
 
-    Se il server ascolta ma ``loaded`` resta falso per 3 minuti (può caricare il modello alla
-    prima richiesta), si prosegue: il primo ``chat`` lo carica e aspetta fino al suo timeout.
+    If the server is listening but ``loaded`` stays false for 3 minutes (lazy-load on first
+    request), proceed anyway so the first ``chat`` call triggers loading within its timeout.
     """
-    fine = time.time() + minuti * 60
-    ascolta_da = None
-    while time.time() < fine:
+    deadline = time.time() + minutes * 60
+    listening_since = None
+    while time.time() < deadline:
         if proc.poll() is not None:
-            log.error("il server è uscito con codice %s durante l'avvio", proc.returncode)
+            log.error("server exited with code %s during startup", proc.returncode)
             return False
         try:
-            h = cli._chiama("/health", timeout=10)  # noqa: SLF001
+            h = cli._call("/health", timeout=10)  # noqa: SLF001
             if h.get("status") == "ok":
-                ascolta_da = ascolta_da or time.time()
-                if h.get("loaded", True) or time.time() - ascolta_da > 180:
+                listening_since = listening_since or time.time()
+                if h.get("loaded", True) or time.time() - listening_since > 180:
                     return True
-        except Exception:  # noqa: BLE001  (finché il server non ascolta ci sono errori di connessione)
+        except Exception:  # noqa: BLE001  (connection errors are expected until server binds)
             pass
         time.sleep(10)
     return False
 
 
-def ferma_server(proc: subprocess.Popen | None) -> dict:
-    """Ferma il server che abbiamo avviato e i suoi motori; verifica che la GPU si liberi."""
+def stop_server(proc: subprocess.Popen | None) -> dict:
+    """Terminate the started server and any child engines; wait for GPU memory to clear."""
     info: dict = {}
     if proc is not None and proc.poll() is None:
         subprocess.run(
@@ -237,142 +237,139 @@ def ferma_server(proc: subprocess.Popen | None) -> dict:
         try:
             proc.wait(timeout=60)
         except subprocess.TimeoutExpired:
-            info["attenzione"] = "il server non è uscito entro 60 s"
-    # motori orfani: all'avvio abbiamo verificato che nessuno girava, quindi sono nostri
-    for nome in ("strata.exe", "strata-vision.exe"):
-        subprocess.run(["taskkill", "/IM", nome, "/F"], capture_output=True, check=False)
+            info["warning"] = "server did not exit within 60s"
+    # Clean up orphan engines: startup checks ensured none were running beforehand
+    for name in ("strata.exe", "strata-vision.exe"):
+        subprocess.run(["taskkill", "/IM", name, "/F"], capture_output=True, check=False)
     for _ in range(30):
         if (
-            not gpu_guard.porta_aperta()
-            and (gpu_guard.memoria_gpu_usata_mib() or 0) < gpu_guard.SOGLIA_MIB_LIBERA
+            not gpu_guard.is_port_open()
+            and (gpu_guard.gpu_memory_used_mib() or 0) < gpu_guard.FREE_MIB_THRESHOLD
         ):
             break
         time.sleep(2)
-    info["gpu_usata_mib_dopo"] = gpu_guard.memoria_gpu_usata_mib()
-    info["porta_aperta_dopo"] = gpu_guard.porta_aperta()
+    info["gpu_used_mib_after"] = gpu_guard.gpu_memory_used_mib()
+    info["port_open_after"] = gpu_guard.is_port_open()
     return info
 
 
 # ----------------------------------------------------------------------------------
-# benchmark e giudizio
+# Benchmark and spot-check judge
 # ----------------------------------------------------------------------------------
 
 
-def brano(docs: list[synth.DocumentoSintesi], token: int, salta: int) -> str:
-    """Testo reale di circa ``token`` token, da documenti diversi a ogni dimensione (niente prefisso in cache)."""
-    n = int(token * synth.CARATTERI_PER_TOKEN)
-    pezzi, tot = [], 0
-    for d in docs[salta:] + docs[:salta]:
-        pezzi.append(d.testo[: n - tot])
-        tot += len(pezzi[-1])
-        if tot >= n:
+def sample_passage(docs: list[synth.SynthDoc], tokens: int, offset: int) -> str:
+    """Real text of roughly ``tokens`` tokens drawn from rotating documents (avoids KV prefix hits)."""
+    n = int(tokens * synth.CHARS_PER_TOKEN)
+    parts, total = [], 0
+    for d in docs[offset:] + docs[:offset]:
+        parts.append(d.text[: n - total])
+        total += len(parts[-1])
+        if total >= n:
             break
-    return "\n\n".join(pezzi)
+    return "\n\n".join(parts)
 
 
-def benchmark(
+def run_benchmark(
     cli: synth.ClientStrata,
-    docs: list[synth.DocumentoSintesi],
-    stato: Stato,
-    dimensioni: tuple[int, ...] = (4096, 16384, 32768),
+    docs: list[synth.SynthDoc],
+    status: StatusTracker,
+    sizes: tuple[int, ...] = (4096, 16384, 32768),
 ) -> dict:
     res: dict = {"prefill": {}}
-    cli.chat(
-        [{"role": "user", "content": "Rispondi solo: ok"}], max_token=4, temperatura=0.0
-    )  # caldo
+    cli.chat([{"role": "user", "content": "Reply only: ok"}], max_tokens=4, temperature=0.0)
     r = cli.chat(
         [
             {
                 "role": "user",
-                "content": "Scrivi un testo continuo di circa 400 parole sulla "
-                "manutenzione degli impianti industriali.",
+                "content": "Write a continuous text of about 400 words about industrial plant maintenance.",
             }
         ],
-        max_token=500,
-        temperatura=0.7,
+        max_tokens=500,
+        temperature=0.7,
     )
-    res["decodifica"] = {
-        "output_token": r["output_token"],
-        "secondi": r["secondi"],
-        "token_s": round((r["output_token"] or 0) / max(r["secondi"], 1e-6), 1),
+    res["decode"] = {
+        "output_tokens": r["output_tokens"],
+        "seconds": r["seconds"],
+        "tokens_per_s": round((r["output_tokens"] or 0) / max(r["seconds"], 1e-6), 1),
         "timings": r["timings"],
     }
-    stato.set(benchmark=res)
-    for i, n in enumerate(dimensioni):
+    status.set(benchmark=res)
+    for i, n in enumerate(sizes):
         nonce = uuid.uuid4().hex
-        testo = f"[{nonce}]\n" + brano(docs, n, salta=(i * 7) % max(len(docs), 1))
+        text = f"[{nonce}]\n" + sample_passage(docs, n, offset=(i * 7) % max(len(docs), 1))
         try:
             r = cli.chat(
-                [{"role": "user", "content": testo + "\n\nRispondi solo con la parola OK."}],
-                max_token=2,
-                temperatura=0.0,
+                [{"role": "user", "content": text + "\n\nReply only with the word OK."}],
+                max_tokens=2,
+                temperature=0.0,
             )
             res["prefill"][str(n)] = {
-                "prompt_token": r["prompt_token"],
-                "secondi": r["secondi"],
-                "token_s": round((r["prompt_token"] or 0) / max(r["secondi"], 1e-6), 1),
+                "prompt_tokens": r["prompt_tokens"],
+                "seconds": r["seconds"],
+                "tokens_per_s": round((r["prompt_tokens"] or 0) / max(r["seconds"], 1e-6), 1),
                 "timings": r["timings"],
             }
         except Exception as e:  # noqa: BLE001
-            res["prefill"][str(n)] = {"errore": f"{type(e).__name__}: {e}"}
+            res["prefill"][str(n)] = {"error": f"{type(e).__name__}: {e}"}
             log.warning("prefill %d: %s", n, e)
             break
-        stato.set(benchmark=res)
+        status.set(benchmark=res)
     return res
 
 
-def campione_giudizio(accettate: list[dict], n: int, seed: int = 0) -> list[dict]:
-    """``n`` domande spartite tra i documenti (una per documento, poi di nuovo)."""
-    per_doc: dict[str, list[dict]] = {}
-    for r in accettate:
-        per_doc.setdefault(r["doc_id"], []).append(r)
+def sample_for_judge(accepted: list[dict], n: int, seed: int = 0) -> list[dict]:
+    """Sample ``n`` questions balanced round-robin across documents."""
+    by_doc: dict[str, list[dict]] = {}
+    for r in accepted:
+        by_doc.setdefault(r["doc_id"], []).append(r)
     rng = random.Random(seed)
-    code = [rng.sample(v, len(v)) for v in per_doc.values()]
-    rng.shuffle(code)
+    queues = [rng.sample(v, len(v)) for v in by_doc.values()]
+    rng.shuffle(queues)
     out: list[dict] = []
-    while len(out) < n and any(code):
-        for c in code:
-            if c and len(out) < n:
-                out.append(c.pop())
+    while len(out) < n and any(queues):
+        for q in queues:
+            if q and len(out) < n:
+                out.append(q.pop())
     return out
 
 
-def giudizio(
+def run_judge(
     cli: synth.ClientStrata,
-    docs: list[synth.DocumentoSintesi],
-    accettate: list[dict],
+    docs: list[synth.SynthDoc],
+    accepted: list[dict],
     n: int,
-    scadenza: float,
-    f_out: Path,
-    stato: Stato,
+    deadline: float,
+    out_path: Path,
+    status: StatusTracker,
 ) -> dict:
-    per_id = {d.doc_id: d for d in docs}
-    righe = []
-    for rec in campione_giudizio(accettate, n):
-        if time.time() > scadenza:
+    by_id = {d.doc_id: d for d in docs}
+    rows = []
+    for rec in sample_for_judge(accepted, n):
+        if time.time() > deadline:
             break
         try:
-            g = synth.giudica(cli, per_id[rec["doc_id"]], rec)
+            g = synth.judge(cli, by_id[rec["doc_id"]], rec)
         except Exception as e:  # noqa: BLE001
-            log.warning("giudizio %s: %s", rec["qid"], e)
+            log.warning("judge %s: %s", rec["qid"], e)
             continue
-        righe.append(g)
-        with f_out.open("a", encoding="utf-8") as f:
+        rows.append(g)
+        with out_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(g, ensure_ascii=False) + "\n")
-        stato.set(giudizio_parziale=len(righe))
-    k = len(righe)
-    buone = sum(1 for g in righe if g["ritrovata"] and g["autonoma"])
+        status.set(judge_partial=len(rows))
+    k = len(rows)
+    good = sum(1 for g in rows if g["found"] and g["standalone"])
     return {
-        "campione": k,
-        "ritrovate": sum(1 for g in righe if g["ritrovata"]),
-        "autonome": sum(1 for g in righe if g["autonoma"]),
-        "buone": buone,
-        "quota_buone": round(buone / k, 3) if k else None,
+        "sample": k,
+        "found": sum(1 for g in rows if g["found"]),
+        "standalone": sum(1 for g in rows if g["standalone"]),
+        "good": good,
+        "good_share": round(good / k, 3) if k else None,
     }
 
 
 # ----------------------------------------------------------------------------------
-# main
+# Main
 # ----------------------------------------------------------------------------------
 
 
@@ -382,177 +379,180 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--run", default=f"dev-{datetime.now().strftime('%Y-%m-%d')}")
     ap.add_argument("--split", default="dev")
-    ap.add_argument("--obiettivo", type=int, default=1000)
-    ap.add_argument("--finestre-per-documento", type=int, default=16)
+    ap.add_argument("--target", type=int, default=1000)
+    ap.add_argument("--windows-per-doc", type=int, default=16)
     ap.add_argument(
-        "--budget-ore", type=float, default=6.0, help="tempo massimo di benchmark+sintesi+giudizio"
+        "--budget-hours",
+        type=float,
+        default=6.0,
+        help="Total time budget for benchmark + synthesis + judge",
     )
     ap.add_argument(
-        "--giudizio", type=int, default=60, help="domande da controllare a fine sintesi"
+        "--judge", type=int, default=60, help="Questions to spot-check after synthesis"
     )
-    ap.add_argument("--finestra-token", type=int, default=3000)
-    ap.add_argument("--domande-per-finestra", type=int, default=3)
+    ap.add_argument("--window-tokens", type=int, default=3000)
+    ap.add_argument("--questions-per-window", type=int, default=3)
     ap.add_argument(
         "--prompt-version",
-        choices=synth.PROMPT_VERSIONI,
+        choices=synth.PROMPT_VERSIONS,
         default=synth.PROMPT_VERSION,
-        help="p2 (default) o p3 (contesto di sezione, intestazione di tabella, filtri letterali); "
-        "con p3 usare un --run nuovo",
+        help="p2 (default) or p3 (section context, table headers, literal filters); "
+        "use a fresh --run name with p3",
     )
-    ap.add_argument("--attesa-avvio-min", type=float, default=60.0)
-    ap.add_argument("--strata-dir", default=str(STRATA))
+    ap.add_argument("--startup-wait-min", type=float, default=60.0)
+    ap.add_argument("--strata-dir", default=str(STRATA_DIR))
     ap.add_argument("--config", default="strata-swift-iq3_s.json")
-    ap.add_argument("--porta", type=int, default=8080)
-    ap.add_argument("--max-documenti", type=int, default=0)
-    ap.add_argument("--min-documenti", type=int, default=10)
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--max-docs", type=int, default=0)
+    ap.add_argument("--min-docs", type=int, default=10)
     ap.add_argument(
-        "--comando-server-json", default="", help="solo per i test: lista JSON al posto di Strata"
+        "--server-cmd-json", default="", help="Tests only: JSON command list replacing Strata"
     )
-    ap.add_argument("--solo-controlli", action="store_true", help="verifica i prerequisiti e basta")
+    ap.add_argument("--checks-only", action="store_true", help="Verify prerequisites only and exit")
     a = ap.parse_args(argv)
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    stato = Stato(OUT / f"{a.run}.stato.json")
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    # Keep .stato.json and .DONE.json filenames aligned with launch_strata_dataset.ps1 and cr.gpu_guard
+    status = StatusTracker(OUT_DIR / f"{a.run}.stato.json")
     logging.basicConfig(
-        filename=OUT / f"{a.run}.log",
+        filename=OUT_DIR / f"{a.run}.log",
         level=logging.INFO,
         encoding="utf-8",
         format="%(asctime)s %(levelname)s %(message)s",
     )
     logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
     proc: subprocess.Popen | None = None
-    t_inizio = time.time()
-    esito, errore = "errore", None
+    t_start = time.time()
+    outcome, error = "error", None
     try:
-        stato.set(fase="controlli", run=a.run, argomenti=vars(a), processo_in_un_job=in_un_job())
-        if not DOCUMENTI.is_file():
-            raise RuntimeError(f"manca {DOCUMENTI}: esegui scripts/prepara_dataset.py")
-        docs, mancanti = carica_documenti(a.split, a.max_documenti or None)
-        stato.set(documenti=len(docs), senza_testo_estratto=len(mancanti))
-        if len(docs) < a.min_documenti:
+        status.set(phase="checks", run=a.run, args=vars(a), in_job_object=in_job_object())
+        if not DOCUMENTS_CSV.is_file():
+            raise RuntimeError(f"missing {DOCUMENTS_CSV}: run scripts/prepare_dataset.py")
+        docs, missing = load_documents(a.split, a.max_docs or None)
+        status.set(documents=len(docs), missing_extracted_text=len(missing))
+        if len(docs) < a.min_docs:
             raise RuntimeError(
-                f"solo {len(docs)} documenti {a.split} con testo estratto ({len(mancanti)} senza)"
+                f"only {len(docs)} {a.split} documents with extracted text ({len(missing)} missing)"
             )
-        log.info("documenti %s: %d (senza testo: %d)", a.split, len(docs), len(mancanti))
+        log.info("%s documents: %d (missing text: %d)", a.split, len(docs), len(missing))
 
-        if not a.solo_controlli:
-            spegni_wsl()
-        problemi = gpu_guard.problemi_per_strata()
-        if a.solo_controlli:
-            stato.set(
-                fase="controlli finiti",
-                esito="ok" if not problemi else "controlli con problemi",
-                problemi_gpu=problemi,
+        if not a.checks_only:
+            shutdown_wsl()
+        blockers = gpu_guard.strata_blockers()
+        if a.checks_only:
+            status.set(
+                phase="checks done",
+                outcome="ok" if not blockers else "checks failed",
+                gpu_blockers=blockers,
             )
-            log.info("solo controlli: problemi GPU = %s", problemi)
+            log.info("checks only: GPU blockers = %s", blockers)
             return 0
-        if problemi:
-            esito = "abortito"
-            raise RuntimeError("; ".join(problemi))
+        if blockers:
+            outcome = "aborted"
+            raise RuntimeError("; ".join(blockers))
 
-        tieni_sveglio(True)
-        stato.set(fase="avvio del server")
-        cli = synth.ClientStrata(f"http://127.0.0.1:{a.porta}")
-        proc = avvia_server(
+        keep_awake(True)
+        status.set(phase="starting server")
+        cli = synth.ClientStrata(f"http://127.0.0.1:{a.port}")
+        proc = start_server(
             Path(a.strata_dir),
             Path(a.strata_dir) / a.config,
-            a.porta,
-            OUT / f"{a.run}.server.log",
-            json.loads(a.comando_server_json) if a.comando_server_json else None,
+            a.port,
+            OUT_DIR / f"{a.run}.server.log",
+            json.loads(a.server_cmd_json) if a.server_cmd_json else None,
         )
-        stato.set(pid_server=proc.pid)
+        status.set(server_pid=proc.pid)
         t0 = time.time()
-        if not attendi_pronto(cli, proc, a.attesa_avvio_min):
-            raise RuntimeError("il server non è diventato pronto (vedi il log del server)")
-        stato.set(fase="benchmark", secondi_avvio=round(time.time() - t0))
-        scadenza = t_inizio + a.budget_ore * 3600
-        bench = benchmark(cli, docs, stato)
+        if not wait_until_ready(cli, proc, a.startup_wait_min):
+            raise RuntimeError("server did not become ready (see server log)")
+        status.set(phase="benchmark", startup_seconds=round(time.time() - t0))
+        deadline = t_start + a.budget_hours * 3600
+        bench = run_benchmark(cli, docs, status)
 
-        stato.set(fase="dev_synth")
-        scadenza_sintesi = (
-            scadenza - 0.2 * a.budget_ore * 3600
-        )  # un quinto del budget per il giudizio
-        sint = synth.genera(
+        status.set(phase="dev_synth")
+        synth_deadline = deadline - 0.2 * a.budget_hours * 3600  # reserve 20% for spot-check judge
+        synth_res = synth.generate(
             docs,
             cli,
-            OUT,
+            OUT_DIR,
             a.run,
-            obiettivo=a.obiettivo,
-            domande_per_finestra=a.domande_per_finestra,
+            target=a.target,
+            questions_per_window=a.questions_per_window,
             prompt_version=a.prompt_version,
-            token_finestra=a.finestra_token,
-            finestre_per_documento=a.finestre_per_documento,
-            scadenza=scadenza_sintesi,
-            avanzamento=lambda x: stato.set(
-                accettate=x["accettate"], finestre_tentate=x["finestre"]
-            ),
+            window_tokens=a.window_tokens,
+            windows_per_doc=a.windows_per_doc,
+            deadline=synth_deadline,
+            progress=lambda x: status.set(accepted=x["accepted"], windows_attempted=x["windows"]),
         )
-        stato.set(sintesi=sint, fase="giudizio")
-        accettate = synth._leggi_jsonl(OUT / f"{a.run}.jsonl")  # noqa: SLF001
-        if sint.get("interrotto") and len(accettate) < 10:
-            raise RuntimeError(f"generazione interrotta: {sint['interrotto']}")
-        giu = giudizio(
-            cli, docs, accettate, a.giudizio, scadenza, OUT / f"{a.run}.giudizio.jsonl", stato
+        status.set(synthesis=synth_res, phase="judge")
+        accepted = synth._read_jsonl(OUT_DIR / f"{a.run}.jsonl")  # noqa: SLF001
+        if synth_res.get("aborted") and len(accepted) < 10:
+            raise RuntimeError(f"generation aborted: {synth_res['aborted']}")
+        judge_res = run_judge(
+            cli, docs, accepted, a.judge, deadline, OUT_DIR / f"{a.run}.giudizio.jsonl", status
         )
-        tentativi = synth._leggi_jsonl(OUT / f"{a.run}.tentativi.jsonl")  # noqa: SLF001
-        n_t = len(tentativi) or 1
-        riepilogo = {
+        attempts = synth._read_jsonl(OUT_DIR / f"{a.run}.tentativi.jsonl")  # noqa: SLF001
+        n_t = len(attempts) or 1
+        summary = {
             "run": a.run,
             "split": a.split,
-            "documenti": len(docs),
-            "domande_accettate": len(accettate),
-            "finestre_tentate": len(tentativi),
-            "domande_per_chiamata": round(len(accettate) / n_t, 2),
-            "secondi_per_chiamata": round(sum(t["secondi"] for t in tentativi) / n_t, 1),
-            "tipi": {
-                t: sum(1 for r in accettate if r["type"] == t)
-                for t in {r["type"] for r in accettate}
+            "documents": len(docs),
+            "accepted_questions": len(accepted),
+            "windows_attempted": len(attempts),
+            "questions_per_call": round(len(accepted) / n_t, 2),
+            "seconds_per_call": round(
+                sum(t.get("seconds", t.get("secondi", 0)) for t in attempts) / n_t, 1
+            ),
+            "types": {
+                t: sum(1 for r in accepted if r["type"] == t)
+                for t in {r["type"] for r in accepted}
             },
-            "scarti": sint.get("scartate"),
-            "json_non_valido": sint.get("json_non_valido"),
+            "rejected": synth_res.get("rejected"),
+            "invalid_json": synth_res.get("invalid_json"),
             "benchmark": bench,
-            "giudizio": giu,
-            "criterio_70": ("promosso" if (giu["quota_buone"] or 0) >= 0.7 else "NON promosso")
-            if giu["campione"] >= 30
-            else "campione troppo piccolo",
-            "durata_ore": round((time.time() - t_inizio) / 3600, 2),
+            "judge": judge_res,
+            "criterion_70": ("passed" if (judge_res["good_share"] or 0) >= 0.7 else "FAILED")
+            if judge_res["sample"] >= 30
+            else "sample too small",
+            "duration_hours": round((time.time() - t_start) / 3600, 2),
         }
-        stato.set(riepilogo=riepilogo)
-        (OUT / f"{a.run}.riepilogo.json").write_text(
-            json.dumps(riepilogo, indent=2, ensure_ascii=False), "utf-8"
+        status.set(summary=summary)
+        (OUT_DIR / f"{a.run}.riepilogo.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False), "utf-8"
         )
-        esito = "ok"
+        outcome = "ok"
     except Exception as e:  # noqa: BLE001
-        errore = f"{type(e).__name__}: {e}"
-        log.error("%s\n%s", errore, traceback.format_exc())
-        if esito != "abortito":
-            esito = "errore"
+        error = f"{type(e).__name__}: {e}"
+        log.error("%s\n%s", error, traceback.format_exc())
+        if outcome != "aborted":
+            outcome = "error"
     finally:
-        if not a.solo_controlli:
+        if not a.checks_only:
             try:
-                stato.set(fase="arresto del server")
-                # solo se il server l'abbiamo avviato noi: in un abort per "porta occupata" quello
-                # in ascolto è dell'utente e non si tocca
-                chiusura = ferma_server(proc) if proc is not None else {"server_avviato": False}
+                status.set(phase="stopping server")
+                # Only stop if we spawned it: an abort for occupied port must not touch the user's server
+                shutdown_info = (
+                    stop_server(proc) if proc is not None else {"server_started": False}
+                )
             except Exception as e:  # noqa: BLE001
-                chiusura = {"errore_arresto": str(e)}
-            tieni_sveglio(False)
-            (OUT / f"{a.run}.DONE.json").write_text(
+                shutdown_info = {"shutdown_error": str(e)}
+            keep_awake(False)
+            (OUT_DIR / f"{a.run}.DONE.json").write_text(
                 json.dumps(
                     {
-                        "esito": esito,
-                        "errore": errore,
-                        "fine": adesso(),
-                        "chiusura": chiusura,
-                        "durata_ore": round((time.time() - t_inizio) / 3600, 2),
+                        "outcome": outcome,
+                        "error": error,
+                        "finished": now_iso(),
+                        "shutdown": shutdown_info,
+                        "duration_hours": round((time.time() - t_start) / 3600, 2),
                     },
                     indent=2,
                     ensure_ascii=False,
                 ),
                 "utf-8",
             )
-            stato.set(fase="finito", esito=esito, errore=errore, chiusura=chiusura)
-    return 0 if esito == "ok" else 1
+            status.set(phase="finished", outcome=outcome, error=error, shutdown=shutdown_info)
+    return 0 if outcome == "ok" else 1
 
 
 if __name__ == "__main__":

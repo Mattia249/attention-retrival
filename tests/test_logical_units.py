@@ -8,19 +8,19 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from ar.engine import (
+from cr.engine import (
     DEFAULT_COLBERT_DIR,
     DocumentRetrievalEngine,
     extract_document_from_bytes,
 )
-from ar.logical_units import (
+from cr.logical_units import (
     is_liteparse_available,
     pack_complete_logical_units,
     parse_logical_units_from_text,
     strip_page_markers_clean,
 )
-from ar.server import create_app
-from ar.train import eval_rapida as E
+from cr.server import create_app
+from cr.train import fast_eval as E
 
 HAS_BUILT_COLBERT = (DEFAULT_COLBERT_DIR / "model_int8.onnx").is_file() and (
     DEFAULT_COLBERT_DIR / "model.safetensors"
@@ -35,19 +35,19 @@ def _make_word_offsets(text: str) -> np.ndarray:
     return np.asarray(spans, dtype=np.int32).reshape(-1, 2)
 
 
-def _make_corpus_for_texts(docs: dict[str, str]) -> E.CorpusDev:
+def _make_corpus_for_texts(docs: dict[str, str]) -> E.DevCorpus:
     doc_ids = list(docs.keys())
     offsets = [_make_word_offsets(docs[did]) for did in doc_ids]
-    limiti = [0]
+    bounds = [0]
     for off in offsets:
-        limiti.append(limiti[-1] + len(off))
-    return E.CorpusDev(
+        bounds.append(bounds[-1] + len(off))
+    return E.DevCorpus(
         hidden_dir=Path("."),
         doc_ids=doc_ids,
-        limiti=np.asarray(limiti, dtype=np.int64),
+        bounds=np.asarray(bounds, dtype=np.int64),
         offsets=offsets,
-        esclusi=np.zeros(limiti[-1], dtype=bool),
-        testi=docs,
+        excluded=np.zeros(bounds[-1], dtype=bool),
+        texts=docs,
     )
 
 

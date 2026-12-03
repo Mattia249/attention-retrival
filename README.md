@@ -1,4 +1,4 @@
-# Attention-Retrieval
+# Chunkless-Retrieval
 
 **Chunk-free long-document retrieval** built on distilled multilingual ColBERT (`lightonai/mLateOn` + WiSE-FT LoRA), compact 2-bit FastPlaid + AVX2 Asymmetric Distance Computation (Stage 1, **100% CPU**), and an **opt-in** distilled multilingual cross-encoder reranker (`Horizon-Labs/multilingual-reranker-small` + LoRA, CPU ONNX INT8 or GPU fp16/bf16).
 
@@ -17,7 +17,7 @@ Evaluated on 10 external benchmarks (0% overlap with training documents/queries)
 | **Stage 1 + Stage 2 Reranker** (opt-in) | CPU Stage 1 + **GPU** Stage 2 | **68.43%** | **93.41%** | **78.12%** | **~130–290 ms** (~68 ms rerank) |
 | Reference: SOTA Chunk RAG + Qwen3-0.6B Reranker | GPU | 63.30% | 89.67% | 75.01% | ~450–650 ms (GPU) |
 
-Detailed technical reports live in [`docs/15-fase-a-piano-e-risultati.md`](docs/15-fase-a-piano-e-risultati.md), [`docs/16-benchmark-nonlegali-vs-rag.md`](docs/16-benchmark-nonlegali-vs-rag.md), and [`docs/17-reranker-fase-b-opt-in.md`](docs/17-reranker-fase-b-opt-in.md).
+Detailed technical reports live in [`docs/15-externals-80-percent-analysis.md`](docs/15-externals-80-percent-analysis.md), [`docs/16-nonlegal-vs-rag-benchmark.md`](docs/16-nonlegal-vs-rag-benchmark.md), and [`docs/17-phase-b-opt-in-reranker.md`](docs/17-phase-b-opt-in-reranker.md).
 
 ---
 
@@ -86,7 +86,7 @@ python scripts/query_docs.py --kb ./kb --interactive
 ```bash
 python scripts/serve.py --kb ./kb --host 127.0.0.1 --port 8000
 # Or directly with Uvicorn:
-# AR_KB_DIR=./kb uvicorn ar.server:app --host 0.0.0.0 --port 8000
+# CR_KB_DIR=./kb uvicorn cr.server:app --host 0.0.0.0 --port 8000
 ```
 
 Interactive Swagger UI is available at **`http://127.0.0.1:8000/docs`**.
@@ -129,7 +129,7 @@ curl -X POST "http://127.0.0.1:8000/query" \
 ### 6. Use Directly from Python
 
 ```python
-from ar.engine import DocumentRetrievalEngine
+from cr.engine import DocumentRetrievalEngine
 
 with DocumentRetrievalEngine(kb_dir="kb") as engine:
     engine.ingest_file("contract.pdf")

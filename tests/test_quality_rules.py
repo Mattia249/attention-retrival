@@ -1,8 +1,9 @@
-"""Regole di qualita` di docs/01 §Regole di qualita`, verificabili adesso (M0-S1-T1)."""
+"""Quality rules from docs/01 §Quality Rules, verifiable now (M0-S1-T1)."""
 
 from __future__ import annotations
 
 import ast
+import json
 import re
 import sys
 from pathlib import Path
@@ -30,37 +31,37 @@ def _stub_messages() -> list[tuple[Path, str]]:
     return found
 
 
-def test_ogni_segnaposto_punta_a_un_task_della_guida():
-    """Ogni corpo da scrivere ha il task che lo possiede: il file della fase resta la verita`."""
+def test_every_placeholder_points_to_a_guide_task():
+    """Every stub body references its owning task: the phase file remains the source of truth."""
     msgs = _stub_messages()
-    assert msgs, "lo scheletro non contiene piu` segnaposto: i moduli sono stati scritti?"
-    orfane = [(p.name, m) for p, m in msgs if not TASK_ID.search(m)]
-    assert not orfane, f"segnaposto senza task: {orfane}"
+    assert msgs, "the skeleton no longer contains placeholders: have all modules been written?"
+    orphans = [(p.name, m) for p, m in msgs if not TASK_ID.search(m)]
+    assert not orphans, f"placeholders without task ID: {orphans}"
 
 
-def test_test_e_script_si_compilano():
+def test_tests_and_scripts_compile():
     for path in list(ROOT.glob("scripts/*.py")) + list(ROOT.glob("tests/*.py")):
         ast.parse(path.read_text("utf-8"), filename=str(path))
 
 
-def test_nessun_dato_del_set_di_valutazione_in_training():
-    """docs/01: un test controlla che gli insiemi di doc_id siano disgiunti.
+def test_no_eval_set_data_in_training():
+    """docs/01: verify that train and eval doc_id sets are disjoint.
 
-    Attivo da M0-S2-T3 in poi (quando esistono ``data/splits/documents.csv`` e i
-    dati di training). Prima di allora salta in modo esplicito.
+    Active from M0-S2-T3 onward (when ``data/splits/documents.csv`` and training
+    data exist). Before then, skips explicitly.
     """
     splits = ROOT / "data" / "splits" / "documents.csv"
-    from ar.train.data import percorsi_train_default
+    from cr.train.data import default_train_paths
 
-    dati = ROOT / "data"
-    percorsi = list((dati / "train").rglob("*.jsonl"))
-    percorsi.extend(p for p in percorsi_train_default() if p.is_file())
-    for cartella in sorted((dati / "synth-v2").glob("train-p4t-luna-full-*")):
-        percorso = cartella / f"{cartella.name}.jsonl"
-        if percorso.is_file():
-            percorsi.append(percorso)
-    if not splits.is_file() or not percorsi:
-        pytest.skip("set di valutazione e dati di training non ancora presenti (M0-S2-T3, M3-S9)")
+    data_dir = ROOT / "data"
+    paths = list((data_dir / "train").rglob("*.jsonl"))
+    paths.extend(p for p in default_train_paths() if p.is_file())
+    for folder in sorted((data_dir / "synth-v2").glob("train-p4t-luna-full-*")):
+        path = folder / f"{folder.name}.jsonl"
+        if path.is_file():
+            paths.append(path)
+    if not splits.is_file() or not paths:
+        pytest.skip("evaluation set and training data not yet present (M0-S2-T3, M3-S9)")
 
     import csv
 
@@ -71,31 +72,29 @@ def test_nessun_dato_del_set_di_valutazione_in_training():
 
     eval_docs = {d for d, s in split_of.items() if s in {"dev", "test"}}
     train_docs: set[str] = set()
-    for path in percorsi:
+    for path in paths:
         for line in path.read_text("utf-8").splitlines():
             if not line.strip():
                 continue
-            import json
-
             rec = json.loads(line)
             if "doc_id" in rec:
                 train_docs.add(rec["doc_id"])
-    in_comune = eval_docs & train_docs
-    assert not in_comune, f"doc_id in comune tra train e valutazione: {in_comune}"
+    overlap = eval_docs & train_docs
+    assert not overlap, f"doc_id overlap between train and eval: {overlap}"
     assert train_docs and train_docs <= {d for d, s in split_of.items() if s == "train"}
 
 
-def test_record_dei_run_contiene_le_info_richieste(tmp_path):
-    """docs/01: ogni script salva commit, config risolta, versione dell'indice, seed."""
+def test_run_record_contains_required_metadata(tmp_path):
+    """docs/01: every script saves commit, resolved config, index version, and seed."""
     sys.path.insert(0, str(ROOT / "scripts"))
     import new_run
 
     run_dir = new_run.create_run("test-record", runs_dir=tmp_path, seed=7, index_version="v-test")
-    meta = __import__("json").loads((run_dir / "meta.json").read_text("utf-8"))
+    meta = json.loads((run_dir / "meta.json").read_text("utf-8"))
     assert (run_dir / "config.yaml").is_file()
     assert meta["seed"] == 7
     assert meta["index_version"] == "v-test"
     assert meta["commit"] == "no-git" or len(meta["commit"]) == 40
-    for chiave in new_run.META_KEYS:
-        assert chiave in meta, chiave
+    for key in new_run.META_KEYS:
+        assert key in meta, key
     assert run_dir.name.endswith("-test-record")

@@ -12,8 +12,8 @@ import os
 import sys
 from pathlib import Path
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,22 +54,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = p.parse_args(argv)
 
-    os.environ["AR_KB_DIR"] = str(args.kb.resolve())
-    os.environ["AR_ENCODE_DEVICE"] = str(args.encode_device)
-    os.environ["AR_N_THREADS"] = str(args.n_threads)
-    os.environ["AR_PRELOAD_RERANKER"] = "1" if args.preload_reranker else "0"
-    os.environ["AR_PRELOAD_RERANKER_DEVICE"] = str(args.preload_reranker_device)
-    os.environ["AR_PDF_PARSER"] = str(args.pdf_parser)
-    os.environ["AR_PDF_OCR"] = "1" if args.pdf_ocr else "0"
+    os.environ["CR_KB_DIR"] = str(args.kb.resolve())
+    os.environ["CR_ENCODE_DEVICE"] = str(args.encode_device)
+    os.environ["CR_N_THREADS"] = str(args.n_threads)
+    os.environ["CR_PRELOAD_RERANKER"] = "1" if args.preload_reranker else "0"
+    os.environ["CR_PRELOAD_RERANKER_DEVICE"] = str(args.preload_reranker_device)
+    os.environ["CR_PDF_PARSER"] = str(args.pdf_parser)
+    os.environ["CR_PDF_OCR"] = "1" if args.pdf_ocr else "0"
     if args.colbert_dir is not None:
-        os.environ["AR_COLBERT_DIR"] = str(args.colbert_dir.resolve())
+        os.environ["CR_COLBERT_DIR"] = str(args.colbert_dir.resolve())
     if args.reranker_dir is not None:
-        os.environ["AR_RERANKER_DIR"] = str(args.reranker_dir.resolve())
+        os.environ["CR_RERANKER_DIR"] = str(args.reranker_dir.resolve())
 
     import uvicorn
 
-    from ar.engine import DocumentRetrievalEngine
-    from ar.server import create_app
+    from cr.engine import DocumentRetrievalEngine
+    from cr.server import create_app
 
     engine = DocumentRetrievalEngine(
         kb_dir=args.kb,
@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         pdf_ocr=args.pdf_ocr,
     )
     app = create_app(engine, manage_lifecycle=True)
-    print(f"\nAttention-Retrieval API starting at http://{args.host}:{args.port}")
+    print(f"\nChunkless-Retrieval API starting at http://{args.host}:{args.port}")
     print(f"Swagger UI : http://{args.host}:{args.port}/docs")
     print(f"Health     : http://{args.host}:{args.port}/health\n", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

@@ -1,63 +1,67 @@
-# Guida di implementazione: retrieval chunk-free sull'attenzione
+# Implementation Guide: Chunkless Retrieval over Attention
 
-Questa guida trasforma il piano in lavoro eseguibile: cosa costruire, in che ordine, con quali interfacce e come capire che un pezzo è finito. È divisa in 7 fasi (M0–M6) e 18 sprint.
+This guide turns the plan into executable work: what to build, in what order, with which interfaces, and how to verify that a piece is complete. It is divided into 7 phases (M0–M6) and 18 sprints.
 
-- **Fonte di verità per le decisioni**: il doc condiviso, [Piano: retrieval chunk-free sull'attenzione di un modello piccolo](https://claude.ai/artifact/GVt3TTsxDrxHCD8CfftahR). Nella cartella c'è la sua esportazione alla revisione 47: `../Piano retrieval chunk-free sull'attenzione di un modello piccolo.md`.
-- **Fonte di verità per i numeri** (budget, soglie dei gate, parametri di default): il piano e [05-numeri-di-riferimento.md](05-numeri-di-riferimento.md). I file delle fasi rimandano lì e non ripetono quei valori; quando il piano cambia, si aggiorna solo quel file. Fanno eccezione le tolleranze di accettazione dei singoli task, che stanno nel task e sono marcate "provvisorio".
+- **Source of truth for decisions**: the shared doc, [Plan: chunk-free retrieval over a small model's attention](https://claude.ai/artifact/GVt3TTsxDrxHCD8CfftahR). The folder contains its export at revision 47: `../Piano retrieval chunk-free sull'attenzione di un modello piccolo.md`.
+- **Source of truth for numbers** (budgets, gate thresholds, default parameters): the plan and [05-reference-numbers.md](05-reference-numbers.md). The phase files link there and do not repeat those values; when the plan changes, only that file is updated. Exceptions are per-task acceptance tolerances, which live in the task and are marked "provisional".
 
-## Come leggerla
+## How to Read This Guide
 
-| File | Contenuto | Quando serve |
+| File | Contents | When needed |
 | --- | --- | --- |
-| [01-architettura-e-repository.md](01-architettura-e-repository.md) | Struttura del repository, moduli, firme delle funzioni, configurazione | Prima di scrivere codice; ogni volta che si crea un modulo |
-| [02-formati-dati.md](02-formati-dati.md) | Indice su disco, manifest, set di valutazione, etichette del teacher, dati sintetici | Prima di M0 (set di valutazione) e di M2 (indice) |
-| [03-roadmap-e-sprint.md](03-roadmap-e-sprint.md) | Sequenza degli sprint, dipendenze, percorso critico, gate | Pianificazione e revisione a fine sprint |
-| [04-protocollo-di-valutazione.md](04-protocollo-di-valutazione.md) | Metriche, regole di budget, bootstrap appaiato, margini, corpus annidati | Ogni confronto tra sistemi e ogni gate |
-| [05-numeri-di-riferimento.md](05-numeri-di-riferimento.md) | Parametri di default, budget di latenza, storage, soglie dei gate | Ogni volta che serve un numero |
-| [06-prove-e-risultati.md](06-prove-e-risultati.md) | Registro delle prove (dati, training, diagnosi, prior, baseline, tempi) con perché e numeri misurati | Prima di decidere il prossimo esperimento; per citare un risultato |
-| [07-glossario.md](07-glossario.md) | Glossario delle sigle e dei termini (RRF, NMS48, E1–E4, recall@2K, gate G1–G6…) | Quando una sigla non è chiara |
-| [08-dataset-v2.md](08-dataset-v2.md) | Specifica del dataset v2: basi documentali, domande senza nome, multi-hop, regole sui benchmark | Prima di generare o usare domande |
-| [fasi/M0-fondamenta.md](fasi/M0-fondamenta.md) | S1–S3: ambiente, verifiche tecniche, set di valutazione, baseline | — |
-| [fasi/M1-fattibilita-zero-shot.md](fasi/M1-fattibilita-zero-shot.md) | S4–S5: teacher, QRHead, tetto in-context, gate G1 | — |
-| [fasi/M2-prototipo-indice.md](fasi/M2-prototipo-indice.md) | S6–S8: ingestion, indice, stadi 1, 1.5 e 2, gate G2 | — |
-| [fasi/M3-training-indexer.md](fasi/M3-training-indexer.md) | S9–S11: dati, training, ablation, gate G3 | — |
-| [fasi/M4-scala-e-compressione.md](fasi/M4-scala-e-compressione.md) | S12–S13: kernel fuso, 10M e 50M token, compressione, gate G4 | — |
-| [fasi/M5-tabelle-e-immagini.md](fasi/M5-tabelle-e-immagini.md) | S14–S15: token visivi, training T3, gate G5 | — |
-| [fasi/M6-multihop-e-stadio2.md](fasi/M6-multihop-e-stadio2.md) | S16–S18: multi-hop, stadio 2 addestrato, API, gate G6 | — |
+| [01-architecture-and-repository.md](01-architecture-and-repository.md) | Repository structure, modules, function signatures, configuration | Before writing code; whenever creating a module |
+| [02-data-formats.md](02-data-formats.md) | On-disk index, manifest, evaluation sets, teacher labels, synthetic data | Before M0 (evaluation sets) and M2 (index) |
+| [03-roadmap-and-sprints.md](03-roadmap-and-sprints.md) | Sprint sequence, dependencies, critical path, gates | Planning and end-of-sprint review |
+| [04-evaluation-protocol.md](04-evaluation-protocol.md) | Metrics, budget rules, paired bootstrap, margins, nested corpora | Every system comparison and every gate |
+| [05-reference-numbers.md](05-reference-numbers.md) | Default parameters, latency budgets, storage, gate thresholds | Whenever a number is needed |
+| [06-experiments-and-results.md](06-experiments-and-results.md) | Experiment log (data, training, diagnosis, prior, baselines, timings) with rationale and measured numbers | Before deciding the next experiment; when citing a result |
+| [07-glossary.md](07-glossary.md) | Glossary of acronyms and terms (RRF, NMS48, E1–E4, recall@2K, gates G1–G6…) | Whenever an acronym is unclear |
+| [08-dataset-v2.md](08-dataset-v2.md) | Dataset v2 specification: document bases, nameless questions, multi-hop, benchmark rules | Before generating or using questions |
+| [15-externals-80-percent-analysis.md](15-externals-80-percent-analysis.md) | Phase A chunk-free CPU retrieval (`S_Bayes`, BM25F, submodular 2K) on legal/scientific externals | Reference for Phase A design |
+| [16-nonlegal-vs-rag-benchmark.md](16-nonlegal-vs-rag-benchmark.md) | Head-to-head Phase A CPU vs SOTA Hybrid Chunk RAG across 5 non-legal benchmarks | Cross-domain comparison |
+| [17-phase-b-opt-in-reranker.md](17-phase-b-opt-in-reranker.md) | Opt-in distilled multilingual reranker (Phase B, LoRA + WiSE-FT + ONNX INT8) | Optional Stage-2 reranking |
+| [18-hyper-cpu-and-benchmarks.md](18-hyper-cpu-and-benchmarks.md) | `cr.hyper` sub-second CPU engine, `HyperDecisionModel`, and full `@2K/@4K/@8K` benchmark reproduction guide | Reproducing latest CPU & enterprise benchmarks |
+| [phases/M0-foundations.md](phases/M0-foundations.md) | S1–S3: environment, technical checks, evaluation set, baselines | — |
+| [phases/M1-zero-shot-feasibility.md](phases/M1-zero-shot-feasibility.md) | S4–S5: teacher, QRHead, in-context ceiling, gate G1 | — |
+| [phases/M2-index-prototype.md](phases/M2-index-prototype.md) | S6–S8: ingestion, index, stages 1, 1.5, and 2, gate G2 | — |
+| [phases/M3-indexer-training.md](phases/M3-indexer-training.md) | S9–S11: data, training, ablations, gate G3 | — |
+| [phases/M4-scale-and-compression.md](phases/M4-scale-and-compression.md) | S12–S13: fused kernel, 10M and 50M tokens, compression, gate G4 | — |
+| [phases/M5-tables-and-images.md](phases/M5-tables-and-images.md) | S14–S15: visual tokens, T3 training, gate G5 | — |
+| [phases/M6-multihop-and-stage2.md](phases/M6-multihop-and-stage2.md) | S16–S18: multi-hop, trained stage 2, API, gate G6 | — |
 
-Ordine di lettura consigliato per chi inizia: questo file, 03, 01, 02, poi la fase corrente.
+Recommended reading order for newcomers: this file, 03, 01, 02, then the current phase.
 
-## Risorse
+## Resources
 
-- Una RTX 3090 come macchina principale. Il target di inferenza attuale è la GPU: l'inferenza su CPU è uno step successivo ([03 §Ambito attuale](03-roadmap-e-sprint.md#ambito-attuale-gpu-prima-cpu-dopo)).
-- RunPod (RTX 5090) solo per i training lunghi di M3, M5 e M6, se il budget cloud viene approvato (decisione aperta).
+- One RTX 3090 as the primary machine. The current inference target is GPU: CPU inference is a subsequent step ([03 §Current Scope](03-roadmap-and-sprints.md#current-scope-gpu-first-cpu-later)).
+- RunPod (RTX 5090) only for the long training runs of M3, M5, and M6, if cloud budget is approved (open decision).
 
-Gli sprint sono unità di lavoro ordinate, non intervalli di tempo. Con più persone, M5 può procedere in parallelo a M4 dopo G3 (vedi [03-roadmap-e-sprint.md](03-roadmap-e-sprint.md)).
+Sprints are ordered units of work, not time intervals. With multiple contributors, M5 can proceed in parallel with M4 after G3 (see [03-roadmap-and-sprints.md](03-roadmap-and-sprints.md)).
 
-## Convenzioni
+## Conventions
 
-- **Lingua**: documentazione e commenti in italiano; nomi di codice, file e configurazione in inglese.
-- **Criteri di accettazione**: ogni task ha un criterio verificabile, cioè un comando che passa, un numero misurato o un file prodotto. Un task senza criterio non è pronto per lo sprint.
-- **"Da verificare"**: segna i dettagli di librerie e modelli che non sono stati controllati sul codice reale (nomi di classi Hugging Face, attributi interni, limiti dei kernel). Ognuno ha un task di verifica in S1 ([M0](fasi/M0-fondamenta.md#verifiche-tecniche-v1v13)). Finché la verifica non è chiusa, il valore va trattato come ipotesi.
-- **Provvisorio**: segna un valore di default scelto per poter procedere prima che una decisione aperta sia presa. Le decisioni aperte si chiudono entro la fine di M0 (task M0-S3-T6).
-- **Esperimenti**: ogni run scrive un record in `runs/<data>-<nome>/` con config, hash del commit, versione dell'indice, metriche e latenze (formato in [02-formati-dati.md](02-formati-dati.md#registro-degli-esperimenti)). Un risultato senza record non conta per un gate.
-- **Gate**: si superano solo con il protocollo di [04-protocollo-di-valutazione.md](04-protocollo-di-valutazione.md). G1 e G3 sono punti di stop o prosecuzione: se falliscono, le fasi successive si ripianificano.
+- **Language**: documentation, code identifiers, files, and configuration in English.
+- **Acceptance criteria**: every task has a verifiable criterion—a passing command, a measured number, or a produced file. A task without a criterion is not ready for the sprint.
+- **"To verify"**: marks library and model details not yet checked against real code (Hugging Face class names, internal attributes, kernel limits). Each has a verification task in S1 ([M0](phases/M0-foundations.md#technical-checks-v1v13)). Until the check is closed, treat the value as a hypothesis.
+- **Provisional**: marks a default value chosen so work can proceed before an open decision is resolved. Open decisions close by the end of M0 (task M0-S3-T6).
+- **Experiments**: each run writes a record under `runs/<date>-<name>/` with config, commit hash, index version, metrics, and latencies (format in [02-data-formats.md](02-data-formats.md#experiment-registry)). A result without a record does not count toward a gate.
+- **Gates**: passed only with the protocol in [04-evaluation-protocol.md](04-evaluation-protocol.md). G1 and G3 are go/no-go checkpoints: if they fail, subsequent phases are replanned.
 
-## Glossario
+## Glossary
 
-| Termine | Significato |
+| Term | Meaning |
 | --- | --- |
-| Backbone | Qwen3.5-0.8B congelato, usato fino al layer L |
-| Layer L | Layer di attenzione piena da cui si prendono gli hidden state (8, 12 o 16) |
-| Indexer | La retrieval head addestrabile: proiezioni di query, key e pesi |
-| Key | Vettore da 128 dimensioni salvato per ogni token del corpus |
-| Vettore di query | Uno dei H_I vettori prodotti da ogni token della domanda |
-| Stadio 1 | Punteggio su tutti i token del corpus, produce le finestre candidate |
-| Stadio 1.5 | Variante: MaxSim con key fp16 su 1.000 finestre, ne tiene 48 |
-| Stadio 2 | Classifica finale con l'attenzione delle QRHead sui candidati |
-| Finestra | ~96 token attorno a un picco dello stadio 1 |
-| Blocco di layout | Paragrafo, riga di tabella, didascalia o figura, con pagina e bbox |
-| QRHead | Teste di attenzione che puntano allo span di risposta; fanno da teacher |
-| ICR | Calibrazione: attenzione della domanda meno quella di una query neutra |
-| Recall a budget | Frazione dei token di riferimento coperti entro B token restituiti |
-| Corpus annidati | 1M ⊂ 10M ⊂ 50M token, con gli stessi documenti di risposta a ogni scala |
+| Backbone | Frozen Qwen3.5-0.8B, used up to layer L |
+| Layer L | Full-attention layer from which hidden states are taken (8, 12, or 16) |
+| Indexer | The trainable retrieval head: query, key, and weight projections |
+| Key | 128-dimensional vector stored for every token in the corpus |
+| Query vector | One of the H_I vectors produced by each question token |
+| Stage 1 | Scoring over all corpus tokens, producing candidate windows |
+| Stage 1.5 | Variant: MaxSim with fp16 keys on 1,000 windows, keeping 48 |
+| Stage 2 | Final ranking using QRHead attention over candidates |
+| Window | ~96 tokens around a stage 1 peak |
+| Layout block | Paragraph, table row, caption, or figure, with page and bbox |
+| QRHead | Attention heads that point to the answer span; used as teacher |
+| ICR | Calibration: question attention minus neutral-query attention |
+| Recall at budget | Fraction of reference tokens covered within B returned tokens |
+| Nested corpora | 1M ⊂ 10M ⊂ 50M tokens, containing the same answer documents at every scale |

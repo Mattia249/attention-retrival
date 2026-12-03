@@ -1,9 +1,9 @@
-# Modello: transformers deve conoscere qwen3_5 (verifica V1).
-# Le baseline (sentence-transformers, pylate, bm25s, streamlit per l'annotatore)
-# si aggiungono nei loro sprint: V9-V12, M0-S2-T2.
+# Model: transformers must support qwen3_5 (check V1).
+# Baselines (sentence-transformers, pylate, bm25s, streamlit for the annotator)
+# are added in their respective sprints: V9-V12, M0-S2-T2.
 -r torch-cu128.txt
 transformers>=5.12
 accelerate
-torchvision   # processor visivo di Qwen3.5 (V13, M5-S14)
-peft   # adapter di jina-embeddings-v3 (V10)
-huggingface_hub   # prefetch dei pesi (scripts/prepara_coda.py)
+torchvision   # Qwen3.5 vision processor (V13, M5-S14)
+peft   # jina-embeddings-v3 adapter (V10)
+huggingface_hub   # weight prefetch (scripts/prepare_queue.py)

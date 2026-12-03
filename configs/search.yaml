@@ -1,36 +1,36 @@
-# Ricerca: stadi 1, 1.5, 2, fusione, multi-hop (ar/search/, M2-M4-M6).
-# Default: docs/05-numeri-di-riferimento.md §1. Struttura: docs/01 §Configurazione.
+# Search: stages 1, 1.5, 2, fusion, multi-hop (cr/search/, M2-M4-M6).
+# Defaults: docs/05-reference-numbers.md §1. Structure: docs/01 §Configuration.
 
 query:
-  template: "Query: {q}"    # identico tra hop: la domanda deve restare un prefisso stretto
+  template: "Query: {q}"    # identical across hops: question must remain a strict prefix
   max_vectors: 64
 
 stage1:
   smoothing_width: 15
-  n_windows: 128            # 1000 se stage15.enabled
+  n_windows: 128            # 1000 when stage15.enabled
   window_tokens: 96
-  chunk_tokens: 1000000     # dettaglio di implementazione, non un numero del piano: lettura delle key int8 a blocchi (M2-S7-T1)
+  chunk_tokens: 1000000     # implementation detail, not a plan number: chunked int8 key reads (M2-S7-T1)
 
 fusion:
   rrf_k: 60
   cap: 128
 
 stage15:
-  enabled: false            # si attiva solo se supera il suo gate (G2)
+  enabled: false            # enabled only if it passes its gate (G2)
   n_out: 48
 
 stage2:
-  mask: causal              # blockrank solo dopo M6
+  mask: causal              # blockrank only after M6
   icr: true
   null_query: "N/A"
   order: best_near_question
 
 multihop:
   max_hops: 3
-  beam: 2                   # 1 se a 50M i budget non tengono
+  beam: 2                   # 1 if budgets fail at 50M
   new_vectors_per_chain: 32
   stage2_cap: 128
-  alpha: null               # peso appreso in T4 (M6-S16-T2)
+  alpha: null               # weight learned in T4 (M6-S16-T2)
 
 lexical:
-  block_window_tokens: 96   # blocchi più lunghi di una finestra tagliati a ~96 token (M2-S7-T3)
+  block_window_tokens: 96   # blocks longer than one window split at ~96 tokens (M2-S7-T3)

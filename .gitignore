@@ -1,11 +1,11 @@
-# Dati e artefatti: MAI versionati (docs/01-architettura-e-repository.md)
+# Data and artifacts: NEVER tracked in Git (docs/01-architecture-and-repository.md)
 /data/
 /index/
 /runs/
 /hidden/
 /ckpt/
 
-# Ambiente
+# Environment
 .venv/
 venv/
 __pycache__/
@@ -15,8 +15,8 @@ __pycache__/
 *.egg-info/
 .cache/
 wandb/
-# Pesi e copie troncate del modello (resources/, docs/01): si rigenerano con
-# scripts/salva_troncati.py, quindi non si versionano
+# Model weights and truncated copies (resources/, docs/01): regenerated with
+# scripts/save_truncated.py, so they are not versioned
 resources/*.pt
 resources/**/*.pt
 !resources/.gitkeep
@@ -24,10 +24,10 @@ resources/**/*.pt
 .DS_Store
 *.log
 
-# Ambienti alternativi per singole verifiche (V10: transformers 4.x)
+# Alternative environments for individual checks (V10: transformers 4.x)
 envs/
 
-# File locali temporanei e binari compilati
+# Temporary local files and compiled binaries
 .agentflow/
 context.json
 context-minimal.json
@@ -35,6 +35,6 @@ context-minimal.json
 *.so
 *.obj
 
-# Modelli materializzati (rigenerati da models/adapters/ via scripts/setup_models.py) e KB locali
+# Materialized models (rebuilt from models/adapters/ via scripts/setup_models.py) and local KBs
 /models/built/
 /kb/

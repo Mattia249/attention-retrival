@@ -1,34 +1,34 @@
-"""Test di ar.indexer.head (M3-S10-T1): solo CPU, tensori piccoli."""
+"""Tests for ``cr.indexer.head`` (M3-S10-T1): CPU-only, small tensors."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 
-from ar.indexer.head import IndexerHead
+from cr.indexer.head import IndexerHead
 
 
 def _n_params(m: torch.nn.Module) -> int:
     return sum(p.numel() for p in m.parameters())
 
 
-def test_parametri_default_come_docs_05():
+def test_default_params_match_docs_05():
     h = IndexerHead()
-    # docs/05 §7: ~2,3M (query 2,1M, key 0,13M, pesi 0,02M). Conteggio esatto senza bias:
-    # 1024*2048 + 1024*128 + 1024*16 + 1024 (RMSNorm) = 2.245.632. L'"~2,3M" del doc e'
-    # un arrotondamento: tolleranza 2,2-2,4M, e le tre componenti vicine alle cifre del doc.
+    # docs/05 §7: ~2.3M (query 2.1M, key 0.13M, weights 0.02M). Exact count without bias:
+    # 1024*2048 + 1024*128 + 1024*16 + 1024 (RMSNorm) = 2,245,632. The "~2.3M" in docs is
+    # rounded: tolerance 2.2-2.4M, and the three components match the doc figures.
     assert 2_200_000 <= _n_params(h) <= 2_400_000
-    assert _n_params(h.w_q) == 1024 * 16 * 128 == 2_097_152  # ~2,1M
-    assert _n_params(h.w_k) == 1024 * 128 == 131_072  # ~0,13M
-    assert _n_params(h.w_w) == 1024 * 16 == 16_384  # ~0,02M
+    assert _n_params(h.w_q) == 1024 * 16 * 128 == 2_097_152  # ~2.1M
+    assert _n_params(h.w_k) == 1024 * 128 == 131_072  # ~0.13M
+    assert _n_params(h.w_w) == 1024 * 16 == 16_384  # ~0.02M
 
 
-def test_key_mlp_circa_un_milione():
+def test_key_mlp_around_one_million():
     h = IndexerHead(key_mlp=True)
     assert 0.9e6 <= _n_params(h.w_k) <= 1.2e6
 
 
-def test_forme():
+def test_shapes():
     h = IndexerHead(hidden=32, n_heads=4, dim=8)
     x = torch.randn(10, 32)
     assert h.keys(x).shape == (10, 8)
@@ -38,7 +38,7 @@ def test_forme():
     assert h.score(q, w, k).shape == (25,)
 
 
-def test_hidden_bf16_ok_e_output_fp32():
+def test_hidden_bf16_accepted_and_output_fp32():
     h = IndexerHead(hidden=32, n_heads=4, dim=8)
     x = torch.randn(6, 32).to(torch.bfloat16)
     assert h.keys(x).dtype == torch.float32
@@ -48,23 +48,23 @@ def test_hidden_bf16_ok_e_output_fp32():
 
 @pytest.mark.parametrize("activation", ["relu", "linear"])
 @pytest.mark.parametrize("chunk", [None, 1, 7, 100])
-def test_score_coincide_con_doppio_ciclo(activation, chunk):
+def test_score_matches_double_loop(activation, chunk):
     torch.manual_seed(0)
     h = IndexerHead(hidden=16, n_heads=3, dim=5, activation=activation)
     q = torch.randn(4, 3, 5)
     w = torch.randn(4, 3)
     k = torch.randn(23, 5)
-    atteso = torch.zeros(23)
+    expected = torch.zeros(23)
     for s in range(23):
         for t in range(4):
             for j in range(3):
                 d = float(q[t, j] @ k[s])
-                atteso[s] += float(w[t, j]) * (max(d, 0.0) if activation == "relu" else d)
+                expected[s] += float(w[t, j]) * (max(d, 0.0) if activation == "relu" else d)
     got = h.score(q, w, k, chunk=chunk)
-    torch.testing.assert_close(got, atteso, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-5)
 
 
-def test_score_usa_fp32_con_input_bf16():
+def test_score_uses_fp32_with_bf16_inputs():
     h = IndexerHead(hidden=16, n_heads=3, dim=5)
     q = torch.randn(4, 3, 5).bfloat16()
     w = torch.randn(4, 3).bfloat16()
@@ -74,22 +74,22 @@ def test_score_usa_fp32_con_input_bf16():
 
 @pytest.mark.parametrize("activation", ["relu", "linear"])
 @pytest.mark.parametrize("per_question", [True, False])
-def test_score_batch_uguale_a_score(activation, per_question):
+def test_score_batch_matches_score(activation, per_question):
     torch.manual_seed(1)
     h = IndexerHead(hidden=16, n_heads=3, dim=5, activation=activation)
     q = torch.randn(3, 6, 3, 5)
     w = torch.randn(3, 6, 3)
-    w[1, 4:] = 0.0  # padding della seconda domanda (due token in meno)
+    w[1, 4:] = 0.0  # padding on second question (two fewer tokens)
     k = torch.randn(50, 5)
     got = h.score_batch(q, w, k, chunk=8, per_question=per_question)
     assert got.shape == (3, 50)
     for i in range(3):
         torch.testing.assert_close(got[i], h.score(q[i], w[i], k), rtol=1e-5, atol=1e-5)
-    # il padding non cambia il punteggio: stessa domanda troncata a 4 token
+    # padding does not change score: matches question truncated to 4 tokens
     torch.testing.assert_close(got[1], h.score(q[1, :4], w[1, :4], k), rtol=1e-5, atol=1e-5)
 
 
-def test_key_norm_l2_ha_norma_unitaria():
+def test_key_norm_l2_has_unit_norm():
     h = IndexerHead(hidden=16, n_heads=2, dim=8, key_norm="rmsnorm+l2")
     k = h.keys(torch.randn(7, 16))
     torch.testing.assert_close(k.norm(dim=-1), torch.ones(7), rtol=1e-5, atol=1e-5)
@@ -97,28 +97,28 @@ def test_key_norm_l2_ha_norma_unitaria():
     assert not torch.allclose(k0.norm(dim=-1), torch.ones(7))
 
 
-def test_argomenti_non_validi():
+def test_invalid_arguments():
     with pytest.raises(ValueError):
-        IndexerHead(key_norm="boh")
+        IndexerHead(key_norm="bogus")
     with pytest.raises(ValueError):
         IndexerHead(activation="gelu")
 
 
-def test_gradienti_solo_sui_parametri_dell_indexer():
+def test_gradients_only_on_indexer_parameters():
     torch.manual_seed(2)
     h = IndexerHead(hidden=16, n_heads=2, dim=4, key_mlp=True)
-    x = torch.randn(12, 16)  # hidden del backbone congelato: senza grad
+    x = torch.randn(12, 16)  # frozen backbone hidden states: no grad
     assert not x.requires_grad
     q, w = h.queries(x[:3])
     k = h.keys(x)
     h.score(q, w, k, chunk=5).pow(2).sum().backward()
     assert x.grad is None
-    for nome, p in h.named_parameters():
-        assert p.grad is not None and bool(p.grad.abs().sum() > 0), nome
+    for name, p in h.named_parameters():
+        assert p.grad is not None and bool(p.grad.abs().sum() > 0), name
 
 
-def test_from_config_legge_configs():
-    from ar.config import load
+def test_from_config_reads_configs():
+    from cr.config import load
 
     cfg = load(verbose=False)
     h = IndexerHead.from_config(cfg)
@@ -129,5 +129,5 @@ def test_from_config_legge_configs():
         cfg.indexer.activation,
         cfg.indexer.key_mlp,
     )
-    h2 = IndexerHead.from_config(cfg.indexer)  # anche la sola sezione indexer
+    h2 = IndexerHead.from_config(cfg.indexer)  # also accepts indexer section alone
     assert _n_params(h2) == _n_params(h)

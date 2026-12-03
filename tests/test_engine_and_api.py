@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from ar.engine import (
+from cr.engine import (
     DEFAULT_COLBERT_DIR,
     DEFAULT_RERANKER_DIR,
     DocumentExtractionError,
@@ -17,7 +17,7 @@ from ar.engine import (
     extract_document_from_bytes,
     extract_document_from_text,
 )
-from ar.server import create_app
+from cr.server import create_app
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HAS_BUILT_COLBERT = (DEFAULT_COLBERT_DIR / "model_int8.onnx").is_file() and (
@@ -78,8 +78,8 @@ def test_pdf_extraction_pages_and_headings() -> None:
     ext = extract_document_from_bytes(pdf_bytes, "bilancio_2024.pdf")
     assert ext.n_pages == 2
     assert len(ext.page_bounds) == 2
-    assert "[[pagina 1]]" in ext.text
-    assert "[[pagina 2]]" in ext.text
+    assert "[[pagina 1]]" in ext.text or "[[page 1]]" in ext.text
+    assert "[[pagina 2]]" in ext.text or "[[page 2]]" in ext.text
     assert "412,5 milioni" in ext.text
     assert any("Bilancio" in h[2] for h in ext.headings)
 
@@ -266,7 +266,7 @@ def test_fastapi_server_endpoints(tmp_path: Path) -> None:
     with TestClient(app) as client:
         r_root = client.get("/")
         assert r_root.status_code == 200
-        assert "Attention-Retrieval API" in r_root.text
+        assert "Chunkless-Retrieval API" in r_root.text
 
         r_health = client.get("/health")
         assert r_health.status_code == 200

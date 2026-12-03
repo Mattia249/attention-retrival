@@ -1,13 +1,13 @@
-# Pacchetto `ar` (attention-retrieval).
-# Struttura e contratti: docs/01-architettura-e-repository.md
-# Numeri di default: docs/05-numeri-di-riferimento.md (unico file che contiene i numeri)
+# Package `cr` (chunkless-retrieval).
+# Structure and contracts: docs/01-architecture-and-repository.md
+# Default numbers: docs/05-reference-numbers.md (single source of truth for numbers)
 
 [build-system]
 requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ar"
+name = "chunkless-retrieval"
 version = "0.1.0"
 description = "Chunk-free long-document retrieval (CPU Phase A ColBERT + opt-in distilled reranker)"
 requires-python = ">=3.11"
@@ -40,7 +40,7 @@ export = [
     "onnx>=1.17",
     "onnxscript>=0.2",
 ]
-# torch va installato dal wheel index CUDA o CPU (vedi requirements/torch-cu128.txt):
+# torch must be installed from the CUDA or CPU wheel index (see requirements/torch-cu128.txt):
 # uv pip install -r requirements/torch-cu128.txt
 ml = [
     "transformers>=5.12",
@@ -54,11 +54,11 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# i test "slow" girano sul modello reale: `pytest -m slow -q`
+# "slow" tests run on the real model: `pytest -m slow -q`
 addopts = "-q -m 'not slow'"
 markers = [
-    "gpu: test che richiede una GPU libera (V4-V8)",
-    "slow: test lento, saltato di default in CI locale",
+    "gpu: test requiring a free GPU (V4-V8)",
+    "slow: slow test, skipped by default in local CI",
 ]
 
 [tool.ruff]
@@ -70,18 +70,18 @@ extend-exclude = ["data", "index", "runs"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
-# gli script che scrivono il REPORT.md generano righe di markdown e di tabella lunghe
+# Scripts writing REPORT.md generate long markdown and table rows
 [tool.ruff.lint.per-file-ignores]
 "scripts/*" = ["E501"]
-# prompt e frasi di prova in italiano: righe lunghe volute
-"src/ar/data/synth.py" = ["E501"]
+# Prompt templates and test phrases: intentionally long lines
+"src/cr/data/synth.py" = ["E501"]
 "tests/test_synth.py" = ["E501"]
-"src/ar/data/riparazione.py" = ["E501"]
-"src/ar/data/riparazione_run.py" = ["E501"]
-"src/ar/data/riparazione_fasi.py" = ["E501"]
-"tests/test_riparazione_fasi.py" = ["E501"]
-"tests/test_riparazione.py" = ["E501"]
-"tests/test_riparazione_run.py" = ["E501"]
-"src/ar/data/riparazione_assembla.py" = ["E501"]
-"tests/test_riparazione_assembla.py" = ["E501"]
-"tests/test_fase2.py" = ["E501"]
+"src/cr/data/repair.py" = ["E501"]
+"src/cr/data/repair_run.py" = ["E501"]
+"src/cr/data/repair_phases.py" = ["E501"]
+"tests/test_repair_phases.py" = ["E501"]
+"tests/test_repair.py" = ["E501"]
+"tests/test_repair_run.py" = ["E501"]
+"src/cr/data/repair_assemble.py" = ["E501"]
+"tests/test_repair_assemble.py" = ["E501"]
+"tests/test_phase2.py" = ["E501"]

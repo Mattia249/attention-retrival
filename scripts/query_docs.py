@@ -1,8 +1,8 @@
-"""Query a persisted Attention-Retrieval knowledge base from CLI or interactive REPL.
+"""Query a persisted Chunkless-Retrieval knowledge base from CLI or interactive REPL.
 
 Examples:
     python scripts/query_docs.py --kb ./kb --query "What is the termination fee?"
-    python scripts/query_docs.py --kb ./kb --query "Qual e' l'EBITDA 2024?" --rerank
+    python scripts/query_docs.py --kb ./kb --query "What was 2024 EBITDA?" --rerank
     python scripts/query_docs.py --kb ./kb --query "Penalty clause" --rerank --rerank-device cuda
     python scripts/query_docs.py --kb ./kb --interactive
 """
@@ -14,10 +14,10 @@ import json
 import sys
 from pathlib import Path
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
-from ar.engine import DocumentRetrievalEngine, QueryResult  # noqa: E402
+from cr.engine import DocumentRetrievalEngine, QueryResult  # noqa: E402
 
 
 def _print_result(res: QueryResult, *, max_preview: int = 800) -> None:

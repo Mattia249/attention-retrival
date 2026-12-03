@@ -10,19 +10,18 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from ar.search.doc_router import (
+from cr.search.doc_router import (
     ContextualPassageBM25,
     DocRouterBM25F,
     clean_cover_excerpt,
-    log_softmax_prior,
     prior_entropy_norm,
 )
 
 
 def _make_mock_corpus(doc_texts: dict[str, str]):
-    """Build a minimal CorpusDev-compatible object with word-level offsets."""
+    """Build a minimal DevCorpus-compatible object with word-level offsets."""
     doc_ids = sorted(doc_texts.keys())
-    limiti = [0]
+    bounds = [0]
     offsets = []
     for did in doc_ids:
         txt = doc_texts[did]
@@ -33,13 +32,13 @@ def _make_mock_corpus(doc_texts: dict[str, str]):
             tok_spans.append((pos, max(pos + 1, end)))
             pos = end + 1
         offsets.append(np.asarray(tok_spans, dtype=np.int64))
-        limiti.append(limiti[-1] + len(tok_spans))
+        bounds.append(bounds[-1] + len(tok_spans))
     return SimpleNamespace(
         doc_ids=doc_ids,
-        testi=doc_texts,
-        limiti=np.asarray(limiti, dtype=np.int64),
+        texts=doc_texts,
+        bounds=np.asarray(bounds, dtype=np.int64),
         offsets=offsets,
-        esclusi=np.zeros(limiti[-1], dtype=bool),
+        excluded=np.zeros(bounds[-1], dtype=bool),
     )
 
 
@@ -66,10 +65,10 @@ def test_bm25f_router_resolves_near_duplicate_docs_by_cover():
 
 def test_bm25f_strips_page_markers_and_handles_empty_query():
     texts = {
-        "d0": "[[pagina 0]] Annual Report 2024 Mediobanca Group financial statements",
-        "d1": "[[pagina 0]] Annual Report 2024 Kering Group luxury retail",
+        "d0": "[[page 0]] Annual Report 2024 Mediobanca Group financial statements",
+        "d1": "[[page 0]] Annual Report 2024 Kering Group luxury retail",
     }
-    assert "pagina" not in clean_cover_excerpt(texts["d0"]).lower()
+    assert "page" not in clean_cover_excerpt(texts["d0"]).lower()
     router = DocRouterBM25F(["d0", "d1"], texts)
     lp_empty = router.log_prior("")
     assert np.allclose(lp_empty, np.full(2, -math.log(2)))
@@ -96,7 +95,7 @@ def test_contextual_passage_bm25_surfaces_body_clause_on_anchored_query():
 @pytest.mark.parametrize("Q", [19, 32, 55, 73])
 def test_avx2_centroid_bucket_maxsim_matrix_matches_numpy(Q: int):
     """Verify native C++ AVX2 centroid_bucket_maxsim_matrix matches exact NumPy across Q sizes."""
-    from ar.search import _adc_native as ADC
+    from cr.search import _adc_native as ADC
 
     rng = np.random.default_rng(42 + Q)
     n_centroids, D = 512, 128
@@ -128,12 +127,12 @@ def test_avx2_centroid_bucket_maxsim_matrix_matches_numpy(Q: int):
 
 def test_doc_token_stats_identifies_cover_entity_tokens_even_with_running_headers():
     """Cover-saturated tokens get sharply downweighted even if they repeat in running footers."""
-    from ar.search.submodular_decoder import compute_doc_token_stats
+    from cr.search.submodular_decoder import compute_doc_token_stats
 
     # 40 buckets (long doc), 10 query tokens: 0..4 = cover entity tokens (also in running header!), 5..9 = body predicate
     B, Q = 40, 10
     mat = np.full((B, Q), 0.40, dtype=np.float32)  # baseline background
-    # Entity tokens 0..4 spike in cover AND in running header at bucket 15!
+    # Entity tokens 0..4 spike in cover AND in running header at bucket 15
     mat[0:2, 0:5] = 0.95
     mat[15, 0:5] = 0.94
     # Predicate tokens 5..9 spike ONLY in bucket 25 (deep body clause)
@@ -149,7 +148,7 @@ def test_doc_token_stats_identifies_cover_entity_tokens_even_with_running_header
 
 def test_bayesian_factorized_scores_preserve_doc_routing_while_demoting_cover():
     """Right doc's body clause must inherit doc's full E_doc(D) and beat BOTH cover and wrong doc."""
-    from ar.search.submodular_decoder import bayesian_factorized_scores
+    from cr.search.submodular_decoder import bayesian_factorized_scores
 
     # Doc 0 (right doc, lp=0): win 0 = cover (raw=20, cond=2), win 1 = body clause (raw=12, cond=18)
     # Doc 1 (wrong doc, lp=-2): win 2 = random (raw=14, cond=10)
@@ -158,7 +157,7 @@ def test_bayesian_factorized_scores_preserve_doc_routing_while_demoting_cover():
     cond = np.asarray([2.0, 18.0, 10.0], dtype=np.float64)
     lp = np.asarray([0.0, -2.0], dtype=np.float64)
     sc = bayesian_factorized_scores(doc_ids, raw, cond, lp=lp, lam=0.5, alpha_cond=0.80)
-    # Rank #1 MUST be Doc 0 body clause (win 1), beating Doc 0 cover (win 0) AND Doc 1 (win 2)!
+    # Rank #1 MUST be Doc 0 body clause (win 1), beating Doc 0 cover (win 0) AND Doc 1 (win 2)
     assert int(np.argmax(sc)) == 1
     assert sc[1] > sc[0] + 0.5
     assert sc[1] > sc[2] + 0.5
@@ -166,7 +165,7 @@ def test_bayesian_factorized_scores_preserve_doc_routing_while_demoting_cover():
 
 def test_submodular_decoder_breaks_cover_crowding_and_covers_multihop():
     """Submodular 2K decoder must NOT let 5 duplicate cover windows crowd out the deep body clause."""
-    from ar.search.submodular_decoder import submodular_select_windows
+    from cr.search.submodular_decoder import submodular_select_windows
 
     Q = 16
     mu = np.full(Q, 0.40, dtype=np.float32)
@@ -180,7 +179,7 @@ def test_submodular_decoder_breaks_cover_crowding_and_covers_multihop():
             [0, 260, 380],
             [0, 390, 510],
             [0, 520, 640],
-            [0, 5000, 5120],  # gold body clause!
+            [0, 5000, 5120],  # gold body clause
         ],
         dtype=np.int64,
     )
@@ -202,15 +201,15 @@ def test_submodular_decoder_breaks_cover_crowding_and_covers_multihop():
         gamma_sub=1.2,
         len_penalty=0.1,
     )
-    # Rank #1 may take the best cover window (protects genuine cover queries!),
-    # Rank #2 MUST immediately jump to the body clause at 5000..5120!
+    # Rank #1 may take the best cover window (protects genuine cover queries),
+    # Rank #2 MUST immediately jump to the body clause at 5000..5120
     assert wins[0] == (0, 0, 120)
     assert wins[1] == (0, 5000, 5120)
 
 
 def test_boundary_snapping_recovers_full_sentence():
     """Mid-sentence span edges should snap outward to clean sentence/newline boundaries."""
-    from ar.search.submodular_decoder import snap_span_to_boundaries
+    from cr.search.submodular_decoder import snap_span_to_boundaries
 
     text = "Intro line.\nThe termination fee payable by the Company shall be $30 million upon breach.\nNext section."
     words = text.split(" ")
@@ -225,5 +224,3 @@ def test_boundary_snapping_recovers_full_sentence():
     snapped_text = text[int(offs_arr[a_s, 0]) : int(offs_arr[b_s - 1, 1])]
     assert "The termination fee" in snapped_text
     assert "upon breach." in snapped_text
-
-

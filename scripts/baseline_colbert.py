@@ -30,11 +30,11 @@ from typing import Any
 import numpy as np
 import torch
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
-sys.path.insert(0, str(RADICE / "scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
-OUT_DIR = RADICE / "runs" / "2026-11-29-baseline-colbert"
+OUT_DIR = ROOT / "runs" / "2026-11-29-baseline-colbert"
 GTE_REPO = "lightonai/GTE-ModernColBERT-v1"
 GTE_REV = "25f6f7bb8237b7ae25ae1d9b805ce17c0d1cc639"
 MLATEON_REPO = "lightonai/mLateOn"
@@ -50,20 +50,20 @@ def _setup_env(allow_download: bool) -> None:
 
 
 def _load_dev1():
-    import sonda6_dev1 as dev
-    from ar.train import data as D
-    from ar.train import eval_rapida as E
-    from sistema_finale import DocBM25, log_softmax_prior
+    import probe6_dev1 as dev
+    from cr.train import data as D
+    from cr.train import fast_eval as E
+    from final_system import DocBM25, log_softmax_prior
 
-    meta, rows = dev.carica_dump(dev.CHECKPOINT["vecchio"][0])
-    corpus = E.CorpusDev.carica(meta["hidden_dir"], meta["doc_ids"])
-    domande_map = {q["qid"]: q for q in D.leggi_jsonl(str(dev.DOMANDE_JSONL))}
-    valide = set(dev.qid_validi())
-    with (RADICE / "data/splits/documents.csv").open(encoding="utf-8-sig", newline="") as f:
+    meta, rows = dev.load_dump(dev.CHECKPOINT["vecchio"][0])
+    corpus = E.DevCorpus.load(meta["hidden_dir"], meta["doc_ids"])
+    domande_map = {q["qid"]: q for q in D.read_jsonl(str(dev.QUESTIONS_JSONL))}
+    valide = set(dev.valid_qids())
+    with (ROOT / "data/splits/documents.csv").open(encoding="utf-8-sig", newline="") as f:
         gruppi = {r["doc_id"]: r["gruppo"] for r in csv.DictReader(f)}
 
     # Strictly corpus-only DocBM25 (zero leakage from train/test documents)
-    bmdoc = DocBM25(RADICE / "data" / "extracted", doc_ids=corpus.doc_ids)
+    bmdoc = DocBM25(ROOT / "data" / "extracted", doc_ids=corpus.doc_ids)
     pos_corpus = np.asarray([bmdoc.pos[d] for d in corpus.doc_ids], dtype=np.int64)
 
     items: list[dict[str, Any]] = []
@@ -72,17 +72,17 @@ def _load_dev1():
         if qid not in valide:
             continue
         q_full = domande_map[qid]
-        lp_clean = log_softmax_prior(bmdoc.punteggi(q_full["question"]))[pos_corpus]
+        lp_clean = log_softmax_prior(bmdoc.scores(q_full["question"]))[pos_corpus]
         items.append(
             {
                 "qid": qid,
                 "question": q_full["question"],
                 "doc_id": r["doc_id"],
                 "di": int(r["di"]),
-                "lingua": r["lingua"],
+                "lingua": (r.get("lang") or r["lingua"]),
                 "type": r["type"],
                 "gruppo": gruppi[r["doc_id"]],
-                "spans": [tuple(sp) for sp in r["oro"]["spans"]],
+                "spans": [tuple(sp) for sp in (r.get("gold") or r["oro"])["spans"]],
                 "lp_clean": lp_clean.astype(np.float32),
                 "q_full": q_full,
             }
@@ -96,13 +96,13 @@ def _eval_window_list(
     corpus,
     item: dict[str, Any],
 ) -> dict[str, float]:
-    from ar.train import eval_rapida as E
+    from cr.train import fast_eval as E
 
     di = item["di"]
     spans = item["spans"]
-    c2k = E.coperture_span_token(E.applica_budget(wins, 2048), corpus, di, spans)
-    c4k = E.coperture_span_token(E.applica_budget(wins, 4096), corpus, di, spans)
-    pool128 = E.coperture_span_token([w[:3] for w in wins[:128]], corpus, di, spans[:1])[0]
+    c2k = E.token_span_coverages(E.apply_budget(wins, 2048), corpus, di, spans)
+    c4k = E.token_span_coverages(E.apply_budget(wins, 4096), corpus, di, spans)
+    pool128 = E.token_span_coverages([w[:3] for w in wins[:128]], corpus, di, spans[:1])[0]
     return {
         "primo_2k": float(c2k[0] >= 0.5),
         "ogni_2k": float(min(c2k) >= 0.5),
@@ -118,22 +118,22 @@ def _summarize_records(
     records: list[dict[str, Any]],
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from sonda6_comune import bootstrap_cluster
+    from probe6_common import cluster_bootstrap
 
     def _agg(sub: list[dict[str, Any]]) -> dict[str, Any]:
         g = [r["gruppo"] for r in sub]
         out: dict[str, Any] = {"n": len(sub), "n_gruppi": len(set(g))}
         for k in ("primo_2k", "ogni_2k", "primo_4k", "pool128"):
             vals = np.asarray([r[k] for r in sub], dtype=np.float64)
-            m, lo, hi = bootstrap_cluster(vals, g, seed=0, n_boot=2000)
+            m, lo, hi = cluster_bootstrap(vals, g, seed=0, n_boot=2000)
             out[k] = [round(100 * m, 2), round(100 * lo, 2), round(100 * hi, 2)]
         return out
 
     res: dict[str, Any] = {
         "name": name,
         "all": _agg(records),
-        "it": _agg([r for r in records if r["lingua"] == "it"]),
-        "en": _agg([r for r in records if r["lingua"] == "en"]),
+        "it": _agg([r for r in records if (r.get("lang") or r["lingua"]) == "it"]),
+        "en": _agg([r for r in records if (r.get("lang") or r["lingua"]) == "en"]),
         "puntuale": _agg([r for r in records if r["type"] == "puntuale"]),
         "tabella": _agg([r for r in records if r["type"] == "tabella"]),
     }
@@ -248,14 +248,14 @@ def _eval_index_variants(
 
 
 def run_passo0(skip_done: bool = True) -> None:
-    from ar.eval.baselines import chunk_rag
-    from ar.search import colbert_long as CL
+    from cr.eval.baselines import chunk_rag
+    from cr.search import colbert_long as CL
 
     print("\n================ PASSO 0: ZERO-DOWNLOAD ABLATIONS (dev1, 499 valide) ================", flush=True)
     corpus, items = _load_dev1()
-    layouts = CL.load_doc_layouts(corpus, RADICE / "data" / "extracted")
+    layouts = CL.load_doc_layouts(corpus, ROOT / "data" / "extracted")
     print(
-        f"Loaded dev1: {len(corpus.doc_ids)} docs, {corpus.n_token:,} Qwen tokens, {len(items)} valid questions.",
+        f"Loaded dev1: {len(corpus.doc_ids)} docs, {corpus.n_tokens:,} Qwen tokens, {len(items)} valid questions.",
         flush=True,
     )
 
@@ -457,9 +457,9 @@ def run_passo0(skip_done: bool = True) -> None:
 
 
 def run_fair_chunk_rag_256(corpus, items: list[dict[str, Any]], skip_done: bool = True) -> None:
-    from ar.eval.baselines import chunk_rag
-    from ar.search import colbert_long as CL
-    from ar.train import eval_rapida as E
+    from cr.eval.baselines import chunk_rag
+    from cr.search import colbert_long as CL
+    from cr.train import fast_eval as E
 
     names = ("chunk_rag_256_hybrid_norerank", "chunk_rag_256_hybrid_rerank50")
     if all(_already_done(n, skip_done) for n in names):
@@ -468,14 +468,14 @@ def run_fair_chunk_rag_256(corpus, items: list[dict[str, Any]], skip_done: bool 
         return
 
     print("\n--- Fair Chunk RAG Baseline (chunk=256, overlap=32, Qwen3-Emb-0.6B + BM25 + Qwen3-Rerank-0.6B) ---", flush=True)
-    chunks = chunk_rag.costruisci_chunk(corpus, token_chunk=256, sovrapposizione=32)
+    chunks = chunk_rag.build_chunks(corpus, chunk_tokens=256, overlap=32)
     print(f"Built {len(chunks):,} chunks (256/32)", flush=True)
     t0 = time.perf_counter()
-    emb = chunk_rag.embedda_chunk_con_cache(
+    emb = chunk_rag.embed_chunks_cached(
         corpus,
         chunks,
-        token_chunk=256,
-        sovrapposizione=32,
+        chunk_tokens=256,
+        overlap=32,
         cache_dir=OUT_DIR / "cache_chunk256",
         device="cuda",
     )
@@ -483,27 +483,27 @@ def run_fair_chunk_rag_256(corpus, items: list[dict[str, Any]], skip_done: bool 
     print(f"Chunk embeddings ready in {t_emb:.1f}s, shape={emb.shape}", flush=True)
 
     # Pre-encode all 499 queries once with Qwen3-Embedding-0.6B
-    q_embs = chunk_rag.embedda_query([it["question"] for it in items], device="cuda", batch=32)
+    q_embs = chunk_rag.embed_queries([it["question"] for it in items], device="cuda", batch=32)
     # Free embedder from GPU before loading reranker
-    chunk_rag._modello.cache_clear()
+    chunk_rag._model.cache_clear()
     gc.collect()
     torch.cuda.empty_cache()
 
-    bm25 = E.IndiceBM25(corpus, chunks)
+    bm25 = E.BM25Index(corpus, chunks)
     pos_map = {c: i for i, c in enumerate(chunks)}
-    emb_norm = chunk_rag._normalizza(emb)
+    emb_norm = chunk_rag._normalize(emb)
     reranker = CL.QwenPrefixCachedRerankerGPU(device="cuda", batch_size=16, max_doc_tokens=384)
 
     recs_no, recs_rr = [], []
     lat_no, lat_rr = [], []
     for i, item in enumerate(items):
         t_start = time.perf_counter()
-        q_e = chunk_rag._normalizza(q_embs[i : i + 1])[0]
+        q_e = chunk_rag._normalize(q_embs[i : i + 1])[0]
         sim = emb_norm @ q_e
-        densi = chunk_rag._primi(sim, 64)
+        densi = chunk_rag._top_k(sim, 64)
         lessicali = [
             pos_map[(d, a, b)]
-            for d, a, b, _ in bm25.finestre(item["question"], item["lingua"], 64)
+            for d, a, b, _ in bm25.windows(item["question"], item["lingua"], 64)
         ]
         pool = chunk_rag._rrf_chunk([densi, lessicali])
         wins_no = [chunks[idx_c] for idx_c, _ in pool]
@@ -521,7 +521,7 @@ def run_fair_chunk_rag_256(corpus, items: list[dict[str, Any]], skip_done: bool 
         # Rerank top 50 with prefix-cached Qwen3-Reranker-0.6B
         t_rr = time.perf_counter()
         n_rr = min(50, len(wins_no))
-        texts = [chunk_rag.testo_chunk(corpus, c) for c in wins_no[:n_rr]]
+        texts = [chunk_rag.chunk_text(corpus, c) for c in wins_no[:n_rr]]
         sc = reranker.score(item["question"], texts)
         order = np.argsort(-sc, kind="stable")
         wins_rr = [wins_no[int(j)] for j in order] + wins_no[n_rr:]
@@ -599,11 +599,11 @@ def _verify_mlateon_parity(encoder) -> None:
 
 
 def run_race_and_profiles(skip_done: bool = True, run_jina: bool = True) -> None:
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
     print("\n================ MULTILINGUAL ENCODER RACE + B1/B2/B3 PROFILES (dev1) ================", flush=True)
     corpus, items = _load_dev1()
-    layouts = CL.load_doc_layouts(corpus, RADICE / "data" / "extracted")
+    layouts = CL.load_doc_layouts(corpus, ROOT / "data" / "extracted")
 
     # ---- 1. lightonai/mLateOn (Apache 2.0, mmBERT 8K, 128-d) ----
     print("\n>>> Loading lightonai/mLateOn (Apache 2.0, 8K native multilingual)...", flush=True)
@@ -728,7 +728,7 @@ def run_profiles_b1_b2_b3(
     best_lam: float = 0.0,
     skip_done: bool = True,
 ) -> None:
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
     print("\n================ PROFILES B1 / B2 / B3 ON SHARED mLateOn FASTPLAID INDEX ================", flush=True)
     # Build FastPlaid 2-bit (btok=192, zero duplication + zero-overhead Stage 1.5 sliding refinement)
@@ -1009,7 +1009,7 @@ def run_profiles_b1_b2_b3(
 
 
 def run_jina_ceiling(corpus, items, layouts, skip_done: bool = True) -> None:
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
     print("\n>>> Reference ceiling (CC-BY-NC-4.0, non-commercial): jinaai/jina-colbert-v2...", flush=True)
     variants = [
@@ -1061,11 +1061,11 @@ def run_jina_ceiling(corpus, items, layouts, skip_done: bool = True) -> None:
 
 def run_finish(skip_done: bool = True) -> None:
     """Finish benchmark: B2 (mMiniLM + mmBERT) & B3 on proper lam=0.5 pool + jina-colbert-v2 ceiling."""
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
     print("\n================ FINISH STAGE: B2/B3 ON lam=0.5 POOL + JINA-COLBERT-V2 CEILING ================", flush=True)
     corpus, items = _load_dev1()
-    layouts = CL.load_doc_layouts(corpus, RADICE / "data" / "extracted")
+    layouts = CL.load_doc_layouts(corpus, ROOT / "data" / "extracted")
 
     # 1. Reload saved mLateOn FastPlaid 2-bit index (zero GPU) and build lam=0.5 Stage 1 pool
     plaid_dir = OUT_DIR / "plaid_mlateon_w4096_pref_2bit_b192"
@@ -1360,12 +1360,12 @@ def main(argv: list[str] | None = None) -> int:
 
     _setup_env(allow_download=(args.stage in ("race", "finish", "all")))
 
-    from sistema_finale import _priorita_processo
-    from sonda6_comune import guardia_gpu
+    from final_system import _process_priority
+    from probe6_common import gpu_guard
 
-    prio = _priorita_processo()
+    prio = _process_priority()
     print(f"Process priority (read back): {prio}", flush=True)
-    guardia_gpu("baseline_colbert")
+    gpu_guard("baseline_colbert")
 
     skip_done = not args.no_skip
     if args.stage in ("passo0", "all"):

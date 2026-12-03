@@ -30,9 +30,9 @@ import torch
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
-sys.path.insert(0, str(RADICE / "scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 
 def _encode_texts_colbert(
@@ -217,15 +217,15 @@ def eval_ood_canary(enc, canary_path: Path) -> dict[str, Any]:
 
 def _load_matched_train_unseen_probe(n_docs_target: int = 51):
     """Build a 51-doc train corpus (matched in size to dev1's 51 docs) + all held-out train_unseen_q on it."""
-    import ar
-    from ar.search import colbert_long as CL
-    from ar.train import data as D
-    from ar.train import eval_rapida as E
-    from ar.train.colbert_distill import load_split_registry
-    from sistema_finale import DocBM25, log_softmax_prior
+    import cr
+    from cr.search import colbert_long as CL
+    from cr.train import data as D
+    from cr.train import fast_eval as E
+    from cr.train.colbert_distill import load_split_registry
+    from final_system import DocBM25, log_softmax_prior
     from transformers import AutoTokenizer
 
-    unseen_p = RADICE / "data" / "training_colbert" / "train_unseen_q.jsonl"
+    unseen_p = ROOT / "data" / "training_colbert" / "train_unseen_q.jsonl"
     unseen = [json.loads(l) for l in unseen_p.read_text(encoding="utf-8").splitlines() if l.strip()]
     counts = Counter(r["doc_id"] for r in unseen)
     # Deterministic top-51 train docs with most held-out unseen queries (~180-200 queries, matched 51-doc corpus!)
@@ -233,28 +233,28 @@ def _load_matched_train_unseen_probe(n_docs_target: int = 51):
     chosen_set = set(chosen_docs)
     probe_qs = [r for r in unseen if r["doc_id"] in chosen_set]
 
-    est = RADICE / "data" / "extracted"
-    reg = load_split_registry(RADICE / "data" / "splits" / "documents.csv")
-    cfg = ar.config.load(RADICE / "configs", verbose=False)
+    extracted_dir = ROOT / "data" / "extracted"
+    reg = load_split_registry(ROOT / "data" / "splits" / "documents.csv")
+    cfg = cr.config.load(ROOT / "configs", verbose=False)
     qwen_tok = AutoTokenizer.from_pretrained(
         cfg.backbone.model, revision=cfg.backbone.revision, local_files_only=True
     )
-    cache_doc = D.CacheDocumenti(qwen_tok, estrazioni=est, max_in_memoria=1)
-    ids_len, offsets, esclusi, testi = [], [], [], {}
+    cache_doc = D.DocumentCache(qwen_tok, extracted=extracted_dir, max_in_memory=1)
+    ids_len, offsets, excluded, texts = [], [], [], {}
     for d in chosen_docs:
         doc = cache_doc.get(d)
-        testi[d] = D.leggi_testo(d, est)
+        texts[d] = D.read_text(d, extracted_dir)
         ids_len.append(len(doc.ids))
         offsets.append(doc.offsets)
-        esclusi.append(doc.esclusi)
-    lim = np.zeros(len(chosen_docs) + 1, dtype=np.int64)
-    lim[1:] = np.cumsum(ids_len, dtype=np.int64)
-    corpus = E.CorpusDev(
-        est, chosen_docs, lim, offsets, np.concatenate(esclusi) if esclusi else np.zeros(0, bool), testi
+        excluded.append(doc.excluded)
+    bounds = np.zeros(len(chosen_docs) + 1, dtype=np.int64)
+    bounds[1:] = np.cumsum(ids_len, dtype=np.int64)
+    corpus = E.DevCorpus(
+        extracted_dir, chosen_docs, bounds, offsets, np.concatenate(excluded) if excluded else np.zeros(0, bool), texts
     )
-    layouts = CL.load_doc_layouts(corpus, est)
+    layouts = CL.load_doc_layouts(corpus, extracted_dir)
 
-    bmdoc = DocBM25(est, doc_ids=chosen_docs)
+    bmdoc = DocBM25(extracted_dir, doc_ids=chosen_docs)
     pos_c = np.asarray([bmdoc.pos[d] for d in chosen_docs], dtype=np.int64)
     doc_to_i = {d: i for i, d in enumerate(chosen_docs)}
 
@@ -265,15 +265,17 @@ def _load_matched_train_unseen_probe(n_docs_target: int = 51):
         spans = [(int(ca), int(cb)) for ca, cb in r["answer_char_spans"]]
         if not spans:
             continue
-        lp = log_softmax_prior(bmdoc.punteggi(r["question"]))[pos_c]
+        lp = log_softmax_prior(bmdoc.scores(r["question"]))[pos_c]
+        lang = r.get("lang") or r.get("lingua") or reg.get(did, {}).get("lang") or reg.get(did, {}).get("lingua", "en")
+        group = reg.get(did, {}).get("group") or reg.get(did, {}).get("gruppo", did)
         items.append(
             {
                 "qid": r["qid"],
                 "doc_id": did,
                 "di": int(di),
-                "lingua": r.get("lingua", reg.get(did, {}).get("lingua", "en")),
+                "lang": lang,
                 "type": r.get("type", "puntuale"),
-                "gruppo": reg.get(did, {}).get("gruppo", did),
+                "gruppo": group,
                 "question": r["question"],
                 "spans": spans,
                 "lp_clean": lp.astype(np.float32),
@@ -284,7 +286,7 @@ def _load_matched_train_unseen_probe(n_docs_target: int = 51):
 
 def _eval_corpus_exact(enc, corpus, layouts, items, label: str) -> dict[str, Any]:
     import baseline_colbert as BC
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
     q_gpu = enc.encode_queries([it["question"] for it in items], batch_size=32)
     store = CL.TokenDocStore.encode_corpus(
@@ -323,9 +325,9 @@ def _eval_corpus_exact(enc, corpus, layouts, items, label: str) -> dict[str, Any
             {
                 "qid": it["qid"],
                 "doc_id": it["doc_id"],
-                "lingua": it["lingua"],
+                "lang": it.get("lang") or it["lingua"],
                 "type": it["type"],
-                "gruppo": it["gruppo"],
+                "gruppo": it.get("group") or it["gruppo"],
                 **BC._eval_window_list(wins, corpus, it),
             }
         )
@@ -377,7 +379,7 @@ def eval_b1_and_b3_on_dev1(
 ) -> dict[str, Any]:
     """Full end-to-end B1 (100% CPU compact FastPlaid 2-bit + matching ONNX INT8) and B3 GPU on dev1."""
     import baseline_colbert as BC
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
     if b3_configs is None:
         b3_configs = [(False, 0.0)]
@@ -393,7 +395,7 @@ def eval_b1_and_b3_on_dev1(
     gc.collect()
     torch.cuda.empty_cache()
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="ar_eval_b1_"))
+    tmp_root = Path(tempfile.mkdtemp(prefix="cr_eval_b1_"))
     try:
         raw_p = tmp_root / "raw"
         cmp_p = tmp_root / "compact"
@@ -460,9 +462,9 @@ def eval_b1_and_b3_on_dev1(
                 {
                     "qid": it["qid"],
                     "doc_id": it["doc_id"],
-                    "lingua": it["lingua"],
+                    "lang": it.get("lang") or it["lingua"],
                     "type": it["type"],
-                    "gruppo": it["gruppo"],
+                    "gruppo": it.get("group") or it["gruppo"],
                     **BC._eval_window_list(wins_b1, dev_corpus, it),
                 }
             )
@@ -518,9 +520,9 @@ def eval_b1_and_b3_on_dev1(
                     {
                         "qid": it["qid"],
                         "doc_id": it["doc_id"],
-                        "lingua": it["lingua"],
+                        "lang": it.get("lang") or it["lingua"],
                         "type": it["type"],
-                        "gruppo": it["gruppo"],
+                        "gruppo": it.get("group") or it["gruppo"],
                         **BC._eval_window_list(wins, dev_corpus, it),
                     }
                 )
@@ -533,7 +535,7 @@ def eval_b1_and_b3_on_dev1(
             print(
                 f"  [B3 {tag}] 2K={b3_sum['all']['primo_2k'][0]:.2f} "
                 f"(IT={b3_sum['it']['primo_2k'][0]:.2f} EN={b3_sum['en']['primo_2k'][0]:.2f} | "
-                f"punt={b3_sum['puntuale']['primo_2k'][0]:.2f} tab={b3_sum['tabella']['primo_2k'][0]:.2f}) "
+                f"point={b3_sum['puntuale']['primo_2k'][0]:.2f} table={b3_sum['tabella']['primo_2k'][0]:.2f}) "
                 f"p50={b3_sum['p50_ms']}ms",
                 flush=True,
             )
@@ -548,15 +550,15 @@ def eval_b1_and_b3_on_dev1(
 
 def main(argv: list[str] | None = None) -> int:
     import baseline_colbert as BC
-    from ar.search import colbert_long as CL
-    from ar.train.colbert_distill import export_wise_ft_checkpoint
-    from sonda6_comune import guardia_gpu
+    from cr.search import colbert_long as CL
+    from cr.train.colbert_distill import export_wise_ft_checkpoint
+    from probe6_common import gpu_guard
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--adapter", type=Path, default=None, help="Path to adapter_*.pt (omit to eval base mLateOn)")
     p.add_argument("--alphas", type=str, default="0.25,0.5,0.75,1.0", help="Comma-separated WiSE-FT alpha sweep")
     p.add_argument("--base-model", type=str, default="lightonai/mLateOn")
-    p.add_argument("--canary", type=Path, default=RADICE / "data" / "training_colbert" / "ood_canary.json")
+    p.add_argument("--canary", type=Path, default=ROOT / "data" / "training_colbert" / "ood_canary.json")
     p.add_argument("--out", type=Path, required=True, help="Output JSON report path")
     p.add_argument("--skip-unseen", action="store_true")
     p.add_argument("--eval-b1-best", action="store_true", help="Also run full B1 CPU + ONNX INT8 + B3 on winner")
@@ -565,9 +567,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--export-winner-dir", type=Path, default=None, help="Persist winning merged checkpoint here")
     args = p.parse_args(argv)
 
-    guardia_gpu("eval_wise_ft")
+    gpu_guard("eval_wise_ft")
     dev_corpus, dev_items = BC._load_dev1()
-    dev_layouts = CL.load_doc_layouts(dev_corpus, RADICE / "data" / "extracted")
+    dev_layouts = CL.load_doc_layouts(dev_corpus, ROOT / "data" / "extracted")
 
     b3_cfgs = (
         [(False, 0.0), (True, 0.0), (True, 0.25), (True, 0.5), (True, 1.0)]
@@ -593,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"  [WINNER B1 CPU] 2K={b1b3['B1']['all']['primo_2k'][0]:.2f} "
             f"(IT={b1b3['B1']['it']['primo_2k'][0]:.2f} EN={b1b3['B1']['en']['primo_2k'][0]:.2f} | "
-            f"punt={b1b3['B1']['puntuale']['primo_2k'][0]:.2f} tab={b1b3['B1']['tabella']['primo_2k'][0]:.2f}) "
+            f"point={b1b3['B1']['puntuale']['primo_2k'][0]:.2f} table={b1b3['B1']['tabella']['primo_2k'][0]:.2f}) "
             f"p128={b1b3['B1']['all']['pool128'][0]:.2f} p50={b1b3['B1']['p50_ms']}ms disk={b1b3['B1']['disk_mb']}MB",
             flush=True,
         )
@@ -617,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
         configs = [(f"alpha_{a:.2f}", args.adapter, a) for a in alphas]
 
     all_res: dict[str, Any] = {"adapter": str(args.adapter) if args.adapter else None, "runs": {}}
-    tmp_dir = Path(tempfile.mkdtemp(prefix="ar_wise_sweep_"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="cr_wise_sweep_"))
     try:
         for tag, ad_p, alpha in configs:
             print(f"\n================ EVAL {tag} ================", flush=True)
@@ -633,8 +635,8 @@ def main(argv: list[str] | None = None) -> int:
             d_all = dev1_res["all"]
             print(
                 f"  [dev1] 2K={d_all['primo_2k'][0]:.2f} (IT={dev1_res['it']['primo_2k'][0]:.2f} "
-                f"EN={dev1_res['en']['primo_2k'][0]:.2f} | punt={dev1_res['puntuale']['primo_2k'][0]:.2f} "
-                f"tab={dev1_res['tabella']['primo_2k'][0]:.2f}) | p128={d_all['pool128'][0]:.2f} | "
+                f"EN={dev1_res['en']['primo_2k'][0]:.2f} | point={dev1_res['puntuale']['primo_2k'][0]:.2f} "
+                f"table={dev1_res['tabella']['primo_2k'][0]:.2f}) | p128={d_all['pool128'][0]:.2f} | "
                 f"cone={dev1_res['cone_cos_512']:.4f}",
                 flush=True,
             )

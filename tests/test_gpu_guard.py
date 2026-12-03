@@ -1,59 +1,59 @@
-"""Guardia sulla GPU: nessun job in parallelo a Strata, e il desktop non conta come calcolo."""
+"""GPU guard: no jobs in parallel with Strata, and desktop processes do not count as compute."""
 
 from __future__ import annotations
 
 import pytest
 
-from ar import gpu_guard
+from cr import gpu_guard
 
 
-def _stato(**kw):
+def _status(**kw):
     base = {
-        "strata_in_ascolto": False,
-        "gpu_usata_mib": 1000,
-        "processi_di_calcolo": [],
-        "wsl_attiva": False,
+        "strata_listening": False,
+        "gpu_used_mib": 1000,
+        "compute_processes": [],
+        "wsl_active": False,
     }
     return {**base, **kw}
 
 
-def test_via_libera_con_il_solo_desktop(monkeypatch):
-    monkeypatch.setattr(gpu_guard, "stato", lambda: _stato())
-    assert gpu_guard.problemi_per_strata() == []
-    gpu_guard.rifiuta_se_strata("test")
+def test_clear_when_only_desktop_is_running(monkeypatch):
+    monkeypatch.setattr(gpu_guard, "status", lambda: _status())
+    assert gpu_guard.strata_blockers() == []
+    gpu_guard.reject_if_strata_active("test")
 
 
-def test_porta_gpu_wsl_e_calcolo_bloccano_l_avvio(monkeypatch):
+def test_port_gpu_wsl_and_compute_block_launch(monkeypatch):
     monkeypatch.setattr(
         gpu_guard,
-        "stato",
-        lambda: _stato(
-            strata_in_ascolto=True,
-            gpu_usata_mib=20000,
-            processi_di_calcolo=["123, C:/x/python.exe"],
-            wsl_attiva=True,
+        "status",
+        lambda: _status(
+            strata_listening=True,
+            gpu_used_mib=20000,
+            compute_processes=["123, C:/x/python.exe"],
+            wsl_active=True,
         ),
     )
-    p = " | ".join(gpu_guard.problemi_per_strata())
-    assert "8080" in p and "20000" in p and "python" in p and "WSL" in p
+    msg = " | ".join(gpu_guard.strata_blockers())
+    assert "8080" in msg and "20000" in msg and "python" in msg and "WSL" in msg
 
 
-def test_un_job_gpu_si_rifiuta_se_strata_e_attivo(monkeypatch):
-    monkeypatch.setattr(gpu_guard, "stato", lambda: _stato(strata_in_ascolto=True))
-    with pytest.raises(gpu_guard.GpuOccupata):
-        gpu_guard.rifiuta_se_strata("bench")
+def test_gpu_job_rejects_when_strata_is_active(monkeypatch):
+    monkeypatch.setattr(gpu_guard, "status", lambda: _status(strata_listening=True))
+    with pytest.raises(gpu_guard.GpuBusyError):
+        gpu_guard.reject_if_strata_active("bench")
     monkeypatch.setattr(
-        gpu_guard, "stato", lambda: _stato(processi_di_calcolo=["9, C:/s/engine/strata.exe"])
+        gpu_guard, "status", lambda: _status(compute_processes=["9, C:/s/engine/strata.exe"])
     )
-    with pytest.raises(gpu_guard.GpuOccupata):
-        gpu_guard.rifiuta_se_strata("bench")
+    with pytest.raises(gpu_guard.GpuBusyError):
+        gpu_guard.reject_if_strata_active("bench")
 
 
-def test_i_processi_del_desktop_non_sono_calcolo(monkeypatch):
-    uscita = (
+def test_desktop_processes_are_not_treated_as_compute(monkeypatch):
+    output = (
         "11748, C:/Windows/explorer.exe\n"
         "24104, C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe\n"
         "9, C:/Users/M/.venv/Scripts/python.exe\n"
     )
-    monkeypatch.setattr(gpu_guard, "_nvidia_smi", lambda *a: uscita)
-    assert gpu_guard.processi_gpu_di_calcolo() == ["9, C:/Users/M/.venv/Scripts/python.exe"]
+    monkeypatch.setattr(gpu_guard, "_nvidia_smi", lambda *a: output)
+    assert gpu_guard.gpu_compute_processes() == ["9, C:/Users/M/.venv/Scripts/python.exe"]

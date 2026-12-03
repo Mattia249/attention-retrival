@@ -1,23 +1,23 @@
 #!/usr/bin/env python
-"""Verifiche tecniche V1, V2, V3 (docs/fasi/M0-fondamenta.md §"Verifiche tecniche V1-V13").
+"""Technical checks V1, V2, V3 (docs/fasi/M0-fondamenta.md §"Verifiche tecniche V1-V13").
 
-Chiudono le ipotesi marcate "da verificare" nella guida: finche' non passano, i
-valori corrispondenti nella guida restano ipotesi.
+Close the assumptions marked "to verify" in the phase guide: until they pass,
+the corresponding values in the guide remain unverified assumptions.
 
-- V1: classe Hugging Face, versione minima di transformers, percorso dell'attributo
-  dei decoder layer, separazione tra modello linguistico e torre visiva.
-- V2: quali layer sono di attenzione piena (confronto con il piano: 4, 8, 12, 16, 20, 24).
-- V3: struttura dell'attenzione: norme su q e k, RoPE (parziale?), gate di output,
-  mappa GQA, head_dim. Test: ``softmax(q k^T / sqrt(d)) v`` ricalcolato a mano sulle
-  ultime n_q righe deve coincidere con l'output eager del modulo.
+- V1: Hugging Face class, minimum transformers version, decoder layer attribute
+  path, separation between language model and vision tower.
+- V2: which layers are full attention (compared against plan: 4, 8, 12, 16, 20, 24).
+- V3: attention structure: norms on q and k, partial RoPE, output gate, GQA map,
+  head_dim. Test: manually recomputed ``softmax(q k^T / sqrt(d)) v`` on the last
+  ``n_q`` rows must match the module's eager output.
 
-Uso::
+Usage::
 
     python scripts/verify_v1_v3.py                     # CPU, Qwen/Qwen3.5-0.8B
     python scripts/verify_v1_v3.py --device cuda --seqlen 4096 --nq 32
 
-Scrive ``runs/<data>-verifiche/REPORT.md`` (sezioni V1, V2, V3 + stato dei prerequisiti
-di V4-V8) e il JSON di dettaglio.
+Writes ``runs/<date>-checks/REPORT.md`` (V1, V2, V3 sections + prerequisite status
+for V4-V8) and the detailed JSON ``v1_v2_v3.json``.
 """
 
 from __future__ import annotations
@@ -42,21 +42,21 @@ for _p in (ROOT / "src", ROOT / "scripts"):
 
 import new_run  # noqa: E402
 
-PLAN_FULL_ATTENTION_1_BASED = [4, 8, 12, 16, 20, 24]  # come li indica il piano
-TOLLERANZE = {"float32": 1e-4, "bfloat16": 2e-2, "float16": 2e-2}
+PLAN_FULL_ATTENTION_1_BASED = [4, 8, 12, 16, 20, 24]  # 1-based layer indices in plan
+TOLERANCES = {"float32": 1e-4, "bfloat16": 2e-2, "float16": 2e-2}
 
-# tensori catturati dai forward hook della V3
+# Tensors captured by V3 forward hooks
 CAPTURED: dict = {}
 
 
 # ----------------------------------------------------------------------------------
-# piccoli helper di report
+# Small report helpers
 # ----------------------------------------------------------------------------------
 
 
 def md_table(rows: list[dict]) -> str:
     if not rows:
-        return "_(vuoto)_"
+        return "_(empty)_"
     cols = list(rows[0])
     out = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     for r in rows:
@@ -65,23 +65,23 @@ def md_table(rows: list[dict]) -> str:
 
 
 def package_presence() -> dict[str, str]:
-    """Prerequisiti di V4, V5, V7: pacchetti kernel presenti o assenti."""
+    """V4, V5, V7 prerequisites: kernel packages present or missing."""
     out = {}
     probes = ("fla", "causal_conv1d", "flash_attn", "triton", "triton_windows")
     for mod in probes:
         try:
-            out[mod] = "presente" if importlib.util.find_spec(mod) else "ASSENTE"
+            out[mod] = "present" if importlib.util.find_spec(mod) else "MISSING"
         except ValueError:
-            out[mod] = "ASSENTE"
+            out[mod] = "MISSING"
     return out
 
 
 def int_mm_probe() -> dict:
-    """V6 (microbenchmark minimo): vincoli di forma di ``torch._int_mm`` su CPU."""
+    """V6 (minimal probe): ``torch._int_mm`` shape constraints on CPU."""
     import torch
 
-    res = {"disponibile": hasattr(torch, "_int_mm")}
-    if not res["disponibile"]:
+    res = {"available": hasattr(torch, "_int_mm")}
+    if not res["available"]:
         return res
     for m, k, n in ((256, 128, 256), (1024, 128, 1024), (1000, 128, 1024)):
         try:
@@ -95,7 +95,7 @@ def int_mm_probe() -> dict:
 
 
 def pcie_probe() -> str:
-    """V8 (prima parte): generazione/larghezza del link e memoria GPU occupata."""
+    """V8 (part 1): PCIe link generation/width and used GPU memory."""
     try:
         out = subprocess.run(
             [
@@ -109,17 +109,17 @@ def pcie_probe() -> str:
             check=True,
         )
         return out.stdout.strip()
-    except Exception as e:  # pragma: no cover - dipendente dalla macchina
-        return f"nvidia-smi non disponibile: {e}"
+    except Exception as e:  # pragma: no cover - machine-dependent
+        return f"nvidia-smi unavailable: {e}"
 
 
 # ----------------------------------------------------------------------------------
-# V1: caricamento, percorso dei layer, torri
+# V1: model loading, decoder layer path, towers
 # ----------------------------------------------------------------------------------
 
 
-def load_model(model_id: str, dtype_name: str, device: str, avvisi: list[str]):
-    """Carica il modello in modalità eager (necessaria alla V3)."""
+def load_model(model_id: str, dtype_name: str, device: str, warnings_list: list[str]):
+    """Load the model in eager mode (required for V3 hook comparison)."""
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
@@ -143,15 +143,15 @@ def load_model(model_id: str, dtype_name: str, device: str, avvisi: list[str]):
             factory = label
             break
         except Exception as e:
-            avvisi.append(f"caricamento con {label}: {type(e).__name__}: {e}")
+            warnings_list.append(f"load with {label}: {type(e).__name__}: {e}")
     if model is None:
-        raise RuntimeError("nessun caricamento riuscito: " + " | ".join(avvisi))
+        raise RuntimeError("all model loaders failed: " + " | ".join(warnings_list))
     model.eval()
     return cfg, text_cfg, model, factory
 
 
 def find_layers_attr(model, n_layers: int) -> list[tuple[str, int]]:
-    """Percorsi che portano a una ModuleList di decoder layer (V1)."""
+    """Attribute paths pointing to a ModuleList of decoder layers (V1)."""
     import torch
 
     found = []
@@ -159,13 +159,13 @@ def find_layers_attr(model, n_layers: int) -> list[tuple[str, int]]:
         if isinstance(mod, torch.nn.ModuleList) and len(mod) == n_layers:
             first = mod[0]
             if hasattr(first, "self_attn") or hasattr(first, "linear_attn"):
-                found.append((name or "(radice)", len(mod)))
+                found.append((name or "(root)", len(mod)))
     return found
 
 
 def describe_attention(attn) -> dict:
     return {
-        "classe": type(attn).__name__,
+        "class": type(attn).__name__,
         "head_dim": getattr(attn, "head_dim", None),
         "q_proj_out": attn.q_proj.out_features,
         "k_proj_out": attn.k_proj.out_features,
@@ -178,7 +178,7 @@ def describe_attention(attn) -> dict:
 
 
 def count_towers(model) -> dict:
-    """Parametri per figlio diretto e per nipote: individua torre linguistica e visiva."""
+    """Parameter counts for children and grandchildren to locate text vs vision towers."""
     out = {}
     for name, mod in model.named_children():
         out[name] = sum(p.numel() for p in mod.parameters())
@@ -188,7 +188,7 @@ def count_towers(model) -> dict:
 
 
 # ----------------------------------------------------------------------------------
-# V3: ricalcolo dell'attenzione delle righe di query
+# V3: recompute attention on query rows
 # ----------------------------------------------------------------------------------
 
 
@@ -200,12 +200,12 @@ def _linear(x, lin):
     return F.linear(x, weight, bias)
 
 
-def _norm_comme(x, mod):
-    """RMSNorm applicata a mano, come `Qwen3_5RMSNorm` (scoperto in V3).
+def _norm_as_mod(x, mod):
+    """Manual RMSNorm matching ``Qwen3_5RMSNorm`` (discovered in V3).
 
-    Due dettagli non standard, che un'implementazione ingenua sbaglierebbe:
-    il peso e` usato come ``(1 + w)`` (peso inizializzato a zero) e il prodotto
-    con il peso avviene **in fp32**, con il cast al dtype di x solo alla fine.
+    Two non-standard details that a naive implementation gets wrong:
+    weights are used as ``(1 + w)`` (zero-initialized), and the multiplication
+    with the weight runs **in fp32** with a cast back to ``x.dtype`` at the end.
     """
     import torch
 
@@ -215,8 +215,8 @@ def _norm_comme(x, mod):
     return out.to(x.dtype)
 
 
-def rope_manuale(q, k, cos, sin):
-    """RoPE scritta a mano: ruota solo i primi ``cos.shape[-1]`` canali (parziale)."""
+def manual_rope(q, k, cos, sin):
+    """Manual RoPE: rotates only the first ``cos.shape[-1]`` channels (partial)."""
     import torch
 
     c, s = cos.unsqueeze(1), sin.unsqueeze(1)
@@ -224,45 +224,43 @@ def rope_manuale(q, k, cos, sin):
     q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
     k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
 
-    def ruota(t):
+    def rotate_half(t):
         half = t.shape[-1] // 2
         return torch.cat((-t[..., half:], t[..., :half]), dim=-1)
 
-    q_embed = torch.cat([(q_rot * c) + (ruota(q_rot) * s), q_pass], dim=-1)
-    k_embed = torch.cat([(k_rot * c) + (ruota(k_rot) * s), k_pass], dim=-1)
+    q_embed = torch.cat([(q_rot * c) + (rotate_half(q_rot) * s), q_pass], dim=-1)
+    k_embed = torch.cat([(k_rot * c) + (rotate_half(k_rot) * s), k_pass], dim=-1)
     return q_embed, k_embed, rotary_dim
 
 
 def _rel_err(a, b) -> float:
-
     return float((a - b).abs().sum() / b.abs().sum().clamp_min(1e-12))
 
 
 def recompute_attention(attn, hs, position_embeddings, n_q: int) -> dict:
-    """Ricalcola ``softmax(q k^T / sqrt(d)) v`` sulle ultime n_q righe.
+    """Recompute ``softmax(q k^T / sqrt(d)) v`` on the last ``n_q`` rows.
 
-    Confronto con l'ingresso di ``o_proj`` (l'output del modulo, quindi dopo il gate
-    di output): il valore manuale viene moltiplicato per ``sigmoid(gate)`` e, in
-    parallelo, il valore catturato viene diviso per lo stesso termine per il
-    confronto **prima** del gate.
+    Compared against the input to ``o_proj`` (module output, i.e. after the output
+    gate): the manual value is multiplied by ``sigmoid(gate)`` and, in parallel,
+    the captured tensor is divided by the same gate for a **pre-gate** comparison.
     """
     import torch
     from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb
 
     b, t, _ = hs.shape
     hd = attn.head_dim
-    nh = attn.q_proj.out_features // (hd * 2)  # meta dell'uscita di q_proj e` il gate
+    nh = attn.q_proj.out_features // (hd * 2)  # half of q_proj output is the gate
     nkv = attn.k_proj.out_features // hd
 
     q_lin, gate_lin = torch.chunk(
         _linear(hs, attn.q_proj).view(b, t, nh, hd * 2), 2, dim=-1
     )
-    q = _norm_comme(q_lin, attn.q_norm)
-    k = _norm_comme(_linear(hs, attn.k_proj).view(b, t, nkv, hd), attn.k_norm)
+    q = _norm_as_mod(q_lin, attn.q_norm)
+    k = _norm_as_mod(_linear(hs, attn.k_proj).view(b, t, nkv, hd), attn.k_norm)
     v = _linear(hs, attn.v_proj).view(b, t, nkv, hd)
 
     cos, sin = position_embeddings
-    q_man, k_man, rotary_dim = rope_manuale(
+    q_man, k_man, rotary_dim = manual_rope(
         q.transpose(1, 2), k.transpose(1, 2), cos.to(q.dtype), sin.to(q.dtype)
     )
     q_lib, k_lib = apply_rotary_pos_emb(
@@ -271,7 +269,7 @@ def recompute_attention(attn, hs, position_embeddings, n_q: int) -> dict:
     rope_diff = max((q_man - q_lib).abs().max().item(), (k_man - k_lib).abs().max().item())
 
     groups = nh // nkv
-    # la testa Q h usa la testa KV h // groups (GQA): espansione per gruppi
+    # Q head h uses KV head h // groups (GQA): expand across groups
     k_rep = k_man[:, :, None, :, :].expand(b, nkv, groups, t, hd).reshape(b, nh, t, hd)
     v_rep = v.transpose(1, 2)[:, :, None, :, :].expand(b, nkv, groups, t, hd).reshape(b, nh, t, hd)
 
@@ -279,45 +277,45 @@ def recompute_attention(attn, hs, position_embeddings, n_q: int) -> dict:
     scores = q_rows @ k_rep.transpose(-1, -2) * attn.scaling
     idx = torch.arange(t, device=hs.device)
     rows = torch.arange(t - n_q, t, device=hs.device)
-    consentite = idx[None, :] <= rows[:, None]
-    probs = torch.softmax(scores.masked_fill(~consentite, torch.finfo(scores.dtype).min), dim=-1)
+    allowed = idx[None, :] <= rows[:, None]
+    probs = torch.softmax(scores.masked_fill(~allowed, torch.finfo(scores.dtype).min), dim=-1)
     out_rows = probs @ v_rep
 
     out_flat = out_rows.transpose(1, 2).reshape(b, n_q, nh * hd)
     gate = torch.sigmoid(gate_lin[:, -n_q:, :, :].reshape(b, n_q, nh * hd))
     captured = CAPTURED["o_proj"][:, -n_q:, :].to(out_flat.dtype)
 
-    # Prima del gate il confronto va fatto dove il gate non e` minuscolo: dividere per
-    # sigmoid(gate) ~ 0 amplifica l'arrotondamento del dtype (condizione numerica).
-    rif_pre = captured / gate
+    # Pre-gate comparison must ignore tiny gate values: dividing by sigmoid(gate) ~ 0
+    # amplifies dtype rounding (numerical conditioning).
+    ref_pre = captured / gate
     sel = gate >= 1e-2
-    pre_selettivo = float(
-        (out_flat[sel] - rif_pre[sel]).abs().sum() / rif_pre[sel].abs().sum().clamp_min(1e-12)
+    pre_selective = float(
+        (out_flat[sel] - ref_pre[sel]).abs().sum() / ref_pre[sel].abs().sum().clamp_min(1e-12)
     )
 
     return {
-        "righe_query": n_q,
+        "query_rows": n_q,
         "gate_min": float(gate.min()),
-        "gate_sotto_1e-2": int((~sel).sum()),
-        "errore_relativo_pregate_selettivo": pre_selettivo,
-        "teste_q": nh,
-        "teste_kv": nkv,
-        "gruppi_gqa": groups,
+        "gate_below_1e-2": int((~sel).sum()),
+        "rel_err_pregate_selective": pre_selective,
+        "q_heads": nh,
+        "kv_heads": nkv,
+        "gqa_groups": groups,
         "head_dim": hd,
-        "rope_canali_rotati": rotary_dim,
-        "rope_frazione": round(rotary_dim / hd, 4),
-        "rope_manuale_vs_libreria": rope_diff,
-        "errore_relativo_pregate": _rel_err(out_flat, captured / gate.clamp_min(1e-3)),
-        "errore_relativo_postgate": _rel_err(out_flat * gate, captured),
+        "rope_rotated_channels": rotary_dim,
+        "rope_fraction": round(rotary_dim / hd, 4),
+        "rope_manual_vs_library": rope_diff,
+        "rel_err_pregate": _rel_err(out_flat, captured / gate.clamp_min(1e-3)),
+        "rel_err_postgate": _rel_err(out_flat * gate, captured),
     }
 
 
-def misura_v3(model, ids, full_layers, L, n_q, dtypes) -> list[dict]:
-    """Gira il modello in eager e confronta il ricalcolo manuale per layer e dtype."""
+def measure_v3(model, ids, full_layers, L, n_q, dtypes) -> list[dict]:
+    """Run the model in eager mode and compare manual recomputation per layer and dtype."""
     import torch
 
-    righe: list[dict] = []
-    handle: list = []
+    rows: list[dict] = []
+    handles: list = []
 
     def pre_attn(_m, args, kwargs):
         pos = kwargs.get("position_embeddings")
@@ -330,21 +328,21 @@ def misura_v3(model, ids, full_layers, L, n_q, dtypes) -> list[dict]:
 
     for dt in dtypes:
         model.to(dt)
-        nome_dt = str(dt).replace("torch.", "")
+        dt_name = str(dt).replace("torch.", "")
         for li in [i for i in full_layers if i < L]:
             attn = None
             for name, mod in model.named_modules():
                 if name.endswith(f"layers.{li}.self_attn"):
                     attn = mod
                     break
-            assert attn is not None, f"layer {li} non trovato"
-            handle.append(attn.register_forward_pre_hook(pre_attn, with_kwargs=True))
-            handle.append(attn.o_proj.register_forward_pre_hook(pre_o))
+            assert attn is not None, f"layer {li} not found"
+            handles.append(attn.register_forward_pre_hook(pre_attn, with_kwargs=True))
+            handles.append(attn.o_proj.register_forward_pre_hook(pre_o))
             with torch.no_grad():
                 model(ids, use_cache=False)
-            for h in handle:
+            for h in handles:
                 h.remove()
-            handle.clear()
+            handles.clear()
 
             hs = CAPTURED["hs"]
             pe = (CAPTURED["pe"][0].to(hs.dtype), CAPTURED["pe"][1].to(hs.dtype))
@@ -353,16 +351,18 @@ def misura_v3(model, ids, full_layers, L, n_q, dtypes) -> list[dict]:
             rec.update(
                 {
                     "layer": li,
-                    "dtype": nome_dt,
-                    "soglia": TOLLERANZE[nome_dt],
-                    "esito": "PASSA"
-                    if min(rec["errore_relativo_postgate"], rec["errore_relativo_pregate_selettivo"])
-                    <= TOLLERANZE[nome_dt]
-                    else "FALLISCE",
+                    "dtype": dt_name,
+                    "threshold": TOLERANCES[dt_name],
+                    "status": (
+                        "PASS"
+                        if min(rec["rel_err_postgate"], rec["rel_err_pregate_selective"])
+                        <= TOLERANCES[dt_name]
+                        else "FAIL"
+                    ),
                 }
             )
-            righe.append(rec)
-    return righe
+            rows.append(rec)
+    return rows
 
 
 # ----------------------------------------------------------------------------------
@@ -374,29 +374,29 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--model", default=None, help="default: backbone.model di configs/backbone.yaml")
+    p.add_argument("--model", default=None, help="default: backbone.model in configs/backbone.yaml")
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
     p.add_argument("--seqlen", type=int, default=512)
     p.add_argument("--nq", type=int, default=16)
     p.add_argument("--runs-dir", default=str(ROOT / "runs"))
     a = p.parse_args(argv)
-    from ar.gpu_guard import rifiuta_se_strata
+    from cr.gpu_guard import reject_if_strata_active
 
-    rifiuta_se_strata("verify_v1_v3.py")  # Strata occupa tutta la GPU: niente job in parallelo
+    reject_if_strata_active("verify_v1_v3.py")  # Strata occupies the GPU: no parallel jobs
 
     import torch
     import transformers
     from transformers import AutoTokenizer
 
-    import ar
+    import cr
 
-    cfg = ar.config.load(ROOT / "configs", verbose=False)
+    cfg = cr.config.load(ROOT / "configs", verbose=False)
     model_id = a.model or cfg.backbone.model
     L = cfg.backbone.layer
 
-    run_dir = new_run.create_run("verifiche", config_dir=ROOT / "configs", runs_dir=a.runs_dir)
-    avvisi: list[str] = []
+    run_dir = new_run.create_run("checks", config_dir=ROOT / "configs", runs_dir=a.runs_dir)
+    warnings_list: list[str] = []
     logging.basicConfig(level=logging.WARNING)
 
     device = a.device
@@ -407,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         device = "cuda" if free_gb > 10 else "cpu"
 
     t0 = time.perf_counter()
-    cfg_obj, text_cfg, model, factory = load_model(model_id, a.dtype, device, avvisi)
+    cfg_obj, text_cfg, model, factory = load_model(model_id, a.dtype, device, warnings_list)
     load_s = time.perf_counter() - t0
 
     n_layers = text_cfg.num_hidden_layers
@@ -415,8 +415,8 @@ def main(argv: list[str] | None = None) -> int:
     full_layers = [i for i, lt in enumerate(text_cfg.layer_types) if lt == "full_attention"]
 
     tok = AutoTokenizer.from_pretrained(model_id)
-    base = "Il Sole e` una stella di sequenza principale. " * max(1, a.seqlen // 24)
-    enc = tok(base + "\n\nQuery: di che tipo di stella si tratta?", return_tensors="pt")
+    base = "The Sun is a main-sequence star. " * max(1, a.seqlen // 24)
+    enc = tok(base + "\n\nQuery: what type of star is it?", return_tensors="pt")
     ids = enc.input_ids[:, : a.seqlen].to(model.device)
 
     with torch.no_grad():
@@ -426,45 +426,47 @@ def main(argv: list[str] | None = None) -> int:
 
     v1 = {
         "model_id": model_id,
-        "classe_modello": type(model).__name__,
+        "model_class": type(model).__name__,
         "factory": factory,
         "transformers": transformers.__version__,
         "torch": torch.__version__,
-        "revisione_hf": getattr(text_cfg, "_commit_hash", None) or getattr(cfg_obj, "_commit_hash", None),
+        "hf_revision": getattr(text_cfg, "_commit_hash", None) or getattr(cfg_obj, "_commit_hash", None),
         "model_type": text_cfg.model_type,
-        "n_layer": n_layers,
+        "n_layers": n_layers,
         "hidden_size": text_cfg.hidden_size,
         "head_dim": getattr(text_cfg, "head_dim", None),
-        "teste_q": text_cfg.num_attention_heads,
-        "teste_kv": text_cfg.num_key_value_heads,
+        "q_heads": text_cfg.num_attention_heads,
+        "kv_heads": text_cfg.num_key_value_heads,
         "vocab_size": text_cfg.vocab_size,
         "max_position_embeddings": text_cfg.max_position_embeddings,
-        "path_decoder_layer": layers_attr,
-        "torri_parametri": count_towers(model),
-        "parametri_totali": sum(p_.numel() for p_ in model.parameters()),
-        "forward_solo_testo": {
-            "token": int(ids.shape[1]),
+        "decoder_layer_paths": layers_attr,
+        "tower_params": count_towers(model),
+        "total_params": sum(p_.numel() for p_ in model.parameters()),
+        "text_only_forward": {
+            "tokens": int(ids.shape[1]),
             "n_hidden_states": n_hidden,
-            "primo_shape": tuple(out.hidden_states[0].shape) if out.hidden_states else None,
+            "first_shape": tuple(out.hidden_states[0].shape) if out.hidden_states else None,
             f"hidden[{L}]": hL,
         },
         "device": str(model.device),
         "dtype": a.dtype,
-        "secondi_caricamento": round(load_s, 2),
+        "load_seconds": round(load_s, 2),
     }
     (run_dir / "v1_model_repr.txt").write_text(repr(model), encoding="utf-8")
 
     v2 = {
-        "campo_letto": "text_config.layer_types",
+        "field_read": "text_config.layer_types",
         "layer_types": list(text_cfg.layer_types),
-        "attenzione_piena_0_based": full_layers,
-        "attenzione_piena_da_1": [i + 1 for i in full_layers],
-        "atteso_da_1": PLAN_FULL_ATTENTION_1_BASED,
-        "n_lineari": sum(1 for lt in text_cfg.layer_types if lt == "linear_attention"),
-        "sotto_L": [i for i in full_layers if i < L],
-        "esito": "PASSA"
-        if [i + 1 for i in full_layers] == PLAN_FULL_ATTENTION_1_BASED
-        else "FALLISCE",
+        "full_attention_0_based": full_layers,
+        "full_attention_1_based": [i + 1 for i in full_layers],
+        "expected_1_based": PLAN_FULL_ATTENTION_1_BASED,
+        "n_linear": sum(1 for lt in text_cfg.layer_types if lt == "linear_attention"),
+        "below_L": [i for i in full_layers if i < L],
+        "status": (
+            "PASS"
+            if [i + 1 for i in full_layers] == PLAN_FULL_ATTENTION_1_BASED
+            else "FAIL"
+        ),
     }
 
     attn_ref = None
@@ -474,35 +476,35 @@ def main(argv: list[str] | None = None) -> int:
             break
 
     t1 = time.perf_counter()
-    per_layer = misura_v3(
+    per_layer = measure_v3(
         model, ids, full_layers, L, a.nq, [getattr(torch, a.dtype), torch.float32]
     )
     v3 = {
-        "sequenza_token": int(ids.shape[1]),
-        "righe_query": a.nq,
-        "layer_confrontati": sorted({r["layer"] for r in per_layer}),
+        "seq_tokens": int(ids.shape[1]),
+        "query_rows": a.nq,
+        "layers_compared": sorted({r["layer"] for r in per_layer}),
         "attention": describe_attention(attn_ref),
-        "righe": per_layer,
-        "esito": "PASSA" if per_layer and all(r["esito"] == "PASSA" for r in per_layer) else "FALLISCE",
+        "rows": per_layer,
+        "status": "PASS" if per_layer and all(r["status"] == "PASS" for r in per_layer) else "FAIL",
     }
-    v3["secondi"] = round(time.perf_counter() - t1, 2)
+    v3["seconds"] = round(time.perf_counter() - t1, 2)
 
     pre = {
-        "pacchetti": package_presence(),
+        "packages": package_presence(),
         "torch_int_mm_cpu": int_mm_probe(),
         "nvidia_smi": pcie_probe(),
         "python": platform.python_version(),
-        "device_usato": device,
+        "device_used": device,
     }
 
-    ok = v2["esito"] == "PASSA" and v3["esito"] == "PASSA" and bool(layers_attr)
+    ok = v2["status"] == "PASS" and v3["status"] == "PASS" and bool(layers_attr)
     detail = {
-        "esito_generale": "PASSA" if ok else "FALLISCE",
+        "overall_status": "PASS" if ok else "FAIL",
         "V1": v1,
         "V2": v2,
         "V3": v3,
-        "prerequisiti_V4_V8": pre,
-        "avvisi": avvisi,
+        "prereqs_V4_V8": pre,
+        "warnings": warnings_list,
     }
     (run_dir / "v1_v2_v3.json").write_text(
         json.dumps(detail, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8"
@@ -510,143 +512,140 @@ def main(argv: list[str] | None = None) -> int:
     (run_dir / "REPORT.md").write_text(render(detail), encoding="utf-8")
 
     print(f"run: {run_dir}")
-    print(f"V1: {v1['classe_modello']} via {v1['factory']}; layer attr {layers_attr}")
-    print(f"V2: {v2['esito']} -> {v2['attenzione_piena_da_1']} (atteso {PLAN_FULL_ATTENTION_1_BASED})")
+    print(f"V1: {v1['model_class']} via {v1['factory']}; layer attr {layers_attr}")
+    print(f"V2: {v2['status']} -> {v2['full_attention_1_based']} (expected {PLAN_FULL_ATTENTION_1_BASED})")
     print(
-        f"V3: {v3['esito']} -> errore relativo post-gate max "
-        f"{max(r['errore_relativo_postgate'] for r in per_layer):.2e}, pre-gate selettivo max "
-        f"{max(r['errore_relativo_pregate_selettivo'] for r in per_layer):.2e}, "
-        f"layer {v3['layer_confrontati']}, dtype {sorted({r['dtype'] for r in per_layer})}"
+        f"V3: {v3['status']} -> max post-gate rel err "
+        f"{max(r['rel_err_postgate'] for r in per_layer):.2e}, selective pre-gate max "
+        f"{max(r['rel_err_pregate_selective'] for r in per_layer):.2e}, "
+        f"layers {v3['layers_compared']}, dtypes {sorted({r['dtype'] for r in per_layer})}"
     )
     print(f"report: {run_dir / 'REPORT.md'}")
     return 0 if ok else 1
 
 
 def render(d: dict) -> str:
-    v1, v2, v3, pre = d["V1"], d["V2"], d["V3"], d["prerequisiti_V4_V8"]
-    r0 = v3["righe"][0]
+    v1, v2, v3, pre = d["V1"], d["V2"], d["V3"], d["prereqs_V4_V8"]
+    r0 = v3["rows"][0]
     a = v3["attention"]
     return "\n".join(
         [
-            "# Verifiche tecniche V1-V3",
+            "<!-- checks-v1-v3 -->",
             "",
-            "Comando: `python scripts/verify_v1_v3.py`",
-            f"- commit `{new_run.git_commit(ROOT)}` (sporco: {new_run.git_dirty(ROOT)})",
+            "# Technical Checks V1-V3",
+            "",
+            "Command: `python scripts/verify_v1_v3.py`",
+            f"- commit `{new_run.git_commit(ROOT)}` (dirty: {new_run.git_dirty(ROOT)})",
             f"- torch {v1['torch']} | transformers {v1['transformers']} | python {pre['python']}",
             f"- GPU: {new_run.gpu_description()}",
-            f"- device: {pre['device_usato']} | dtype di caricamento: {v1['dtype']}",
-            f"- caricamento {v1['secondi_caricamento']} s, V3 {v3['secondi']} s su "
-            f"{v3['sequenza_token']} token, eager (l'implementazione di attenzione usata qui)",
-            f"- **esito complessivo: {d['esito_generale']}**",
+            f"- device: {pre['device_used']} | load dtype: {v1['dtype']}",
+            f"- load {v1['load_seconds']} s, V3 {v3['seconds']} s on "
+            f"{v3['seq_tokens']} tokens, eager (attention implementation used here)",
+            f"- **overall status: {d['overall_status']}**",
             "",
-            "## V1 - classe Hugging Face, versione di transformers, layer, torri",
+            "## V1 - Hugging Face class, transformers version, layers, towers",
             "",
-            f"- modello `{v1['model_id']}` (model_type `{v1['model_type']}`, "
-            f"revisione HF `{v1['revisione_hf']}`)",
-            f"- classe caricata: `{v1['classe_modello']}` con `{v1['factory']}`",
-            f"- `transformers` {v1['transformers']}: la famiglia `qwen3_5` e` in transformers da 5.12 "
-            f"-> **versione minima 5.12**",
-            f"- n_layer {v1['n_layer']}, hidden {v1['hidden_size']}, head_dim {v1['head_dim']}, "
-            f"teste Q {v1['teste_q']}, teste KV {v1['teste_kv']}, vocab {v1['vocab_size']:,}, "
-            f"contesto {v1['max_position_embeddings']:,}",
-            f"- **percorso dei decoder layer: `{v1['path_decoder_layer']}`** -> da scrivere in "
-            "`configs/backbone.yaml` (campo `layers_attr`)",
-            f"- parametri totali {v1['parametri_totali']:,}. Suddivisione: "
-            + ", ".join(f"`{k}` {v:,}" for k, v in sorted(v1["torri_parametri"].items())),
-            f"- forward solo testo: {v1['forward_solo_testo']}",
-            "- il `print(model)` completo e` in `v1_model_repr.txt`",
+            f"- model `{v1['model_id']}` (model_type `{v1['model_type']}`, "
+            f"HF revision `{v1['hf_revision']}`)",
+            f"- loaded class: `{v1['model_class']}` via `{v1['factory']}`",
+            f"- `transformers` {v1['transformers']}: the `qwen3_5` family landed in transformers 5.12 "
+            "-> **minimum version 5.12**",
+            f"- n_layers {v1['n_layers']}, hidden {v1['hidden_size']}, head_dim {v1['head_dim']}, "
+            f"Q heads {v1['q_heads']}, KV heads {v1['kv_heads']}, vocab {v1['vocab_size']:,}, "
+            f"context {v1['max_position_embeddings']:,}",
+            f"- **decoder layer path: `{v1['decoder_layer_paths']}`** -> record in "
+            "`configs/backbone.yaml` (`layers_attr`)",
+            f"- total params {v1['total_params']:,}. Breakdown: "
+            + ", ".join(f"`{k}` {v:,}" for k, v in sorted(v1["tower_params"].items())),
+            f"- text-only forward: {v1['text_only_forward']}",
+            "- full `print(model)` saved to `v1_model_repr.txt`",
             "",
-            "## V2 - layer di attenzione piena",
+            "## V2 - full-attention layers",
             "",
-            f"- campo letto: `{v2['campo_letto']}`",
+            f"- field read: `{v2['field_read']}`",
             f"- layer_types: `{'`, `'.join(v2['layer_types'])}`",
-            f"- attenzione piena 0-based {v2['attenzione_piena_0_based']} -> contata da 1: "
-            f"{v2['attenzione_piena_da_1']}",
-            f"- atteso dal piano {v2['atteso_da_1']}: **{v2['esito']}**",
-            f"- layer di attenzione lineare (Gated DeltaNet): {v2['n_lineari']}; "
-            f"sotto il layer L della config: {v2['sotto_L']}",
+            f"- full attention 0-based {v2['full_attention_0_based']} -> 1-based: "
+            f"{v2['full_attention_1_based']}",
+            f"- expected by plan {v2['expected_1_based']}: **{v2['status']}**",
+            f"- linear-attention layers (Gated DeltaNet): {v2['n_linear']}; "
+            f"below config layer L: {v2['below_L']}",
             "",
-            "## V3 - struttura dell'attenzione",
+            "## V3 - attention structure",
             "",
-            f"- modulo `{a['classe']}`: q_proj -> {a['q_proj_out']} (q e gate in un'unica proiezione), "
+            f"- module `{a['class']}`: q_proj -> {a['q_proj_out']} (q and gate fused in one projection), "
             f"k_proj -> {a['k_proj_out']}, v_proj -> {a['v_proj_out']}, o_proj <- {a['o_proj_in']}",
-            f"- norme per testa: `{a['q_norm']}` su q e `{a['k_norm']}` su k, sulla dimensione di testa "
+            f"- per-head norms: `{a['q_norm']}` on q and `{a['k_norm']}` on k, over head_dim "
             f"({a['head_dim']}); scaling {a['scaling']:.5f} = 1/sqrt(head_dim)",
-            "- **la norma e` RMSNorm con peso `(1 + w)`** (peso inizializzato a zero), con il prodotto "
-            "in fp32 e il cast finale: un'implementazione ingenua `w * x_norm` da` un errore relativo "
-            "~0,6 (verificato in questa verifica)",
-            f"- GQA: {r0['teste_q']} teste Q, {r0['teste_kv']} teste KV, gruppi {r0['gruppi_gqa']} "
-            f"-> la testa Q h usa la testa KV h // {r0['gruppi_gqa']}",
-            f"- **RoPE parziale**: {r0['rope_canali_rotati']} canali ruotati su {r0['head_dim']} "
-            f"({r0['rope_frazione'] * 100:.0f}%); la RoPE ricalcolata a mano coincide con quella del "
-            f"modulo (max abs {r0['rope_manuale_vs_libreria']:.2e})",
-            "- gate di output: presente, applicato come `attn_output * sigmoid(gate)` prima di `o_proj`. "
-            "Il confronto numerico solido e` quello **dopo** il gate (l'ingresso reale di `o_proj`): "
-            "dividere per un gate piccolo amplifica l'arrotondamento del dtype, quindi la colonna "
-            "`grezzo` e` solo indicativa",
-            f"- gate minimo osservato {r0['gate_min']:.2e}; posizioni con gate < 1e-2: "
-            f"{r0['gate_sotto_1e-2']} su {r0['righe_query'] * r0['teste_q'] * r0['head_dim']}",
-            "- l'attenzione delle righe di query **non** e` esposta dal modulo: serve l'hook su q/k "
-            "come in M1-S4-T1 (mai materializzare n_ctx x n_ctx)",
+            "- **norm is RMSNorm with `(1 + w)` weight** (zero-initialized), multiplied in fp32 "
+            "and cast at the end: a naive `w * x_norm` gives ~0.6 relative error (verified here)",
+            f"- GQA: {r0['q_heads']} Q heads, {r0['kv_heads']} KV heads, {r0['gqa_groups']} groups "
+            f"-> Q head h uses KV head h // {r0['gqa_groups']}",
+            f"- **partial RoPE**: {r0['rope_rotated_channels']} rotated channels out of {r0['head_dim']} "
+            f"({r0['rope_fraction'] * 100:.0f}%); manual RoPE matches module RoPE "
+            f"(max abs {r0['rope_manual_vs_library']:.2e})",
+            "- output gate: present, applied as `attn_output * sigmoid(gate)` before `o_proj`. "
+            "The numerically stable check is **post-gate** (actual `o_proj` input): dividing by a "
+            "tiny gate amplifies dtype rounding, so the raw pre-gate column is indicative only",
+            f"- min observed gate {r0['gate_min']:.2e}; positions with gate < 1e-2: "
+            f"{r0['gate_below_1e-2']} of {r0['query_rows'] * r0['q_heads'] * r0['head_dim']}",
+            "- query-row attention is **not** exposed by the module: need hook on q/k "
+            "as in M1-S4-T1 (never materialize n_ctx x n_ctx)",
             "",
             md_table(
                 [
                     {
                         "layer": r["layer"],
                         "dtype": r["dtype"],
-                        "errore prima del gate (selettivo)": f"{r['errore_relativo_pregate_selettivo']:.2e}",
-                        "errore dopo il gate": f"{r['errore_relativo_postgate']:.2e}",
-                        "errore pre-gate grezzo": f"{r['errore_relativo_pregate']:.2e}",
-                        "gate minimo": f"{r['gate_min']:.2e}",
-                        "soglia": r["soglia"],
-                        "esito": r["esito"],
+                        "pre-gate err (selective)": f"{r['rel_err_pregate_selective']:.2e}",
+                        "post-gate err": f"{r['rel_err_postgate']:.2e}",
+                        "raw pre-gate err": f"{r['rel_err_pregate']:.2e}",
+                        "min gate": f"{r['gate_min']:.2e}",
+                        "threshold": r["threshold"],
+                        "status": r["status"],
                     }
-                    for r in v3["righe"]
+                    for r in v3["rows"]
                 ]
             ),
             "",
-            f"- **{v3['esito']}**: `softmax(q k^T / sqrt(d)) v` ricalcolato a mano sulle ultime "
-            f"{v3['righe_query']} righe, moltiplicato per `sigmoid(gate)`, coincide con l'ingresso di "
-            f"`o_proj` per i layer {v3['layer_confrontati']}, sia nel dtype di caricamento sia in fp32. "
-            "Coincidono dunque anche i valori prima del gate, perche' il gate e' lo stesso.",
+            f"- **{v3['status']}**: manual `softmax(q k^T / sqrt(d)) v` on the last "
+            f"{v3['query_rows']} rows, multiplied by `sigmoid(gate)`, matches the `o_proj` "
+            f"input across layers {v3['layers_compared']} in both load dtype and fp32. "
+            "Pre-gate values therefore also match since the gate is identical.",
             "",
-            "## Prerequisiti di V4-V8 (chiusura a GPU libera)",
+            "## Prerequisites for V4-V8 (closed on free GPU)",
             "",
-            md_table([{"pacchetto": k, "stato": v} for k, v in pre["pacchetti"].items()]),
+            md_table([{"package": k, "status": v} for k, v in pre["packages"].items()]),
             "",
-            f"- `torch._int_mm` su CPU (V6, vincoli di forma): "
+            f"- `torch._int_mm` on CPU (V6, shape constraints): "
             f"{json.dumps(pre['torch_int_mm_cpu'], ensure_ascii=False)}",
-            f"- `nvidia-smi` link + memoria (V8): `{pre['nvidia_smi']}`",
+            f"- `nvidia-smi` link + memory (V8): `{pre['nvidia_smi']}`",
             "",
-            "| ID | perche' resta aperta | comando che la chiude |",
+            "| ID | why it remains open | command that closes it |",
             "| --- | --- | --- |",
-            "| V4 | kernel Gated DeltaNet: `fla` e `causal_conv1d` non installati | "
-            "`uv pip install flash-linear-attention causal-conv1d`, poi forward di 32K token "
-            "con e senza kernel (tempo e messaggi di fallback) |",
-            "| V5 | FlashAttention 2 con il modello su sm_86 e picco di memoria a 262K token | "
-            "`uv pip install flash-attn --no-build-isolation`, poi forward di 262.144 token fino a L |",
-            "| V6 | TOPS misurati di `torch._int_mm` sulla 3090 (qui solo i vincoli di forma su CPU) | "
-            "`bench/v6_int_mm.py` |",
-            "| V7 | `tl.dot` int8 con accumulo int32 su sm_86: `triton` ASSENTE | "
-            "`uv pip install triton triton-windows`, poi kernel minimo contro `torch._int_mm` |",
-            "| V8 | query del link **sotto carico** e copia host->device da memoria pinned | "
-            "`bench/v8_pcie.py` |",
-            "| V9 | `bm25s` con stemming italiano non installato | "
-            "`uv pip install bm25s PyStemmer`, poi indice di 1.000 blocchi: \"rimborsi\" trova \"rimborso\" |",
-            "| V10 | jina-embeddings-v3: licenza, embedding per token prima del pooling, adapter "
-            "`retrieval.passage`, contesto 8.192 | `uv pip install sentence-transformers`, poi late "
-            "chunking su un documento da 6K token (licenza da annotare) |",
-            "| V11 | PyLate con GTE-ModernColBERT non installato e ID del modello non scelto | "
-            "`uv pip install pylate`, poi indicizzazione e ricerca su 100 chunk |",
-            "| V12 | prompt e istruzioni di Qwen3-Embedding-0.6B e Qwen3-Reranker-0.6B non provati | "
-            "`uv pip install sentence-transformers`, poi ricerca e rerank su 100 chunk con un esempio noto in cima |",
-            "| V13 | input visivo di Qwen3.5: processor, token visivi per pagina, mappa dei patch | "
-            "`AutoProcessor.from_pretrained`, poi una pagina: conteggio token contro i 1.280-1.792 attesi "
-            "(serve per M5, chiusa all'inizio di S14) |",
+            "| V4 | Gated DeltaNet kernels: `fla` and `causal_conv1d` not installed | "
+            "`python scripts/check_kernels.py` |",
+            "| V5 | FlashAttention 2 on sm_86 and peak memory at 262K tokens | "
+            "`python bench/throughput_encode.py --device cuda --attn sdpa,eager --L 8,12,16 --sizes 8192,32768,131072,262144` |",
+            "| V6 | measured `torch._int_mm` TOPS on 3090 (CPU shape check only here) | "
+            "`python scripts/check_kernels.py` |",
+            "| V7 | Triton int8 kernel check on Windows | "
+            "`python scripts/check_kernels.py` |",
+            "| V8 | PCIe link query **under load** and pinned host->device copy | "
+            "`python scripts/check_kernels.py` |",
+            "| V9 | `bm25s` with Italian stemming not checked | "
+            "`python scripts/check_bm25.py` |",
+            "| V10 | jina-embeddings-v3: license, pre-pooling token embeddings, `retrieval.passage` adapter, 8,192 context | "
+            "`python scripts/check_embeddings.py --only v10` |",
+            "| V11 | PyLate with GTE-ModernColBERT on 100 chunks | "
+            "`python scripts/check_embeddings.py --only v11` |",
+            "| V12 | Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B prompts and instructions | "
+            "`python scripts/check_embeddings.py --only v12` |",
+            "| V13 | Qwen3.5 visual input: processor, visual tokens per page, patch map | "
+            "`python scripts/check_vision.py` |",
             "",
-            "## Avvisi",
+            "## Warnings",
             "",
-            "\n".join(f"- {w}" for w in d["avvisi"]) or "- nessuno",
+            "\n".join(f"- {w}" for w in d["warnings"]) or "- none",
             "",
         ]
     )

@@ -1,14 +1,14 @@
-"""Leak-free WiSE-FT sweep, ONNX INT8 export, and S1+S2 calibration on dev1_sviluppo -> conferma.
+"""Leak-free WiSE-FT sweep, ONNX INT8 export, and S1+S2 calibration on dev1 tuning -> confirmation splits.
 
 Zero external peeking; zero access to sealed internal test split.
   1. Caches Phase A top-48 candidate pools for dev1 (open + anchored).
   2. Sweeps WiSE-FT alpha in {0.0, 0.25, 0.50, 0.75, 1.0} for epoch_1 and epoch_2 on:
-     - dev1_sviluppo[open] (249 q)
-     - dev1_sviluppo[anchored] (249 q)
+     - dev1 tuning split [open] (249 q)
+     - dev1 tuning split [anchored] (249 q)
      - ood_canary.json (mldr_it_dev, mldr_en_dev, tatqa_dev MRR@10)
   3. Exports winning checkpoint to ``winner_reranker_ckpt/`` (safetensors + model.onnx + model_int8.onnx).
-  4. Calibrates RerankerFusionConfig (top_k, s1_weight) strictly on dev1_sviluppo, then runs
-     ONE untouched validation on dev1_conferma (26 unseen docs) + real ONNX INT8 CPU latency timing.
+  4. Calibrates RerankerFusionConfig (top_k, s1_weight) strictly on dev1 tuning split, then runs
+     ONE untouched validation on dev1 confirmation split (26 unseen docs) + real ONNX INT8 CPU latency timing.
 """
 
 from __future__ import annotations
@@ -30,9 +30,9 @@ import torch
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
-sys.path.insert(0, str(RADICE / "scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 
 def _build_or_load_dev1_pools(
@@ -46,9 +46,9 @@ def _build_or_load_dev1_pools(
         return json.loads(cache_path.read_text("utf-8"))
 
     import eval_phase_a_internal as E_INT
-    from ar.search import colbert_long as CL
-    from ar.search.doc_router import ContextualPassageBM25, DocRouterBM25F
-    from ar.search.submodular_decoder import PhaseAConfig
+    from cr.search import colbert_long as CL
+    from cr.search.doc_router import ContextualPassageBM25, DocRouterBM25F
+    from cr.search.submodular_decoder import PhaseAConfig
 
     print("[pools] Building dev1 Phase A top-64 pools (499 open + 499 anchored)...", flush=True)
     torch.set_num_threads(8)
@@ -135,7 +135,7 @@ def _score_panel_logits(
     top_k: int = 48,
     max_length: int = 320,
 ) -> list[np.ndarray]:
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
     all_logits: list[np.ndarray] = []
     for i in idxs:
@@ -164,9 +164,9 @@ def _eval_from_precomputed_logits(
     len_penalty: float = 0.05,
 ) -> dict[str, float]:
     import baseline_colbert as BC
-    from ar.search import colbert_long as CL
-    from ar.search.reranker_cpu import _overlap_aware_order_2k
-    from ar.search.submodular_decoder import robust_zscore
+    from cr.search import colbert_long as CL
+    from cr.search.reranker_cpu import _overlap_aware_order_2k
+    from cr.search.submodular_decoder import robust_zscore
 
     r2k, r4k, doc1 = [], [], []
     for pos, i in enumerate(idxs):
@@ -209,17 +209,17 @@ def _eval_from_precomputed_logits(
 
 def main(argv: list[str] | None = None) -> int:
     import eval_phase_a_internal as E_INT
-    from ar.search.reranker_cpu import (
+    from cr.search.reranker_cpu import (
         OnnxCrossEncoderReranker,
         RerankerFusionConfig,
         TorchCrossEncoderReranker,
         build_doc_headers_cache,
         rerank_candidates_fused,
     )
-    from ar.train.reranker_distill import export_reranker_onnx_int8, export_wise_ft_reranker
+    from cr.train.reranker_distill import export_reranker_onnx_int8, export_wise_ft_reranker
 
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--run-dir", type=Path, default=RADICE / "runs" / "2026-11-30-train-reranker-cpu")
+    p.add_argument("--run-dir", type=Path, default=ROOT / "runs" / "2026-11-30-train-reranker-cpu")
     p.add_argument("--base-model", type=str, default="Horizon-Labs/multilingual-reranker-small")
     p.add_argument("--alphas", type=str, default="0.25,0.5,0.75,1.0")
     args = p.parse_args(argv)
@@ -234,13 +234,13 @@ def main(argv: list[str] | None = None) -> int:
         open_items,
         anchored_items,
     )
-    canary = json.loads((RADICE / "data" / "training_colbert" / "ood_canary.json").read_text("utf-8"))
+    canary = json.loads((ROOT / "data" / "training_colbert" / "ood_canary.json").read_text("utf-8"))
 
-    svil_idx = [i for i, it in enumerate(open_items) if it["subsplit"] == "sviluppo"]
-    conf_idx = [i for i, it in enumerate(open_items) if it["subsplit"] == "conferma"]
+    tune_idx = [i for i, it in enumerate(open_items) if it["subsplit"] == "sviluppo"]
+    confirm_idx = [i for i, it in enumerate(open_items) if it["subsplit"] == "conferma"]
     all_idx = list(range(len(open_items)))
 
-    # Evaluate base (alpha=0.0) + epoch_1 & epoch_2 WiSE-FT sweep strictly on dev1_sviluppo + canary
+    # Evaluate base (alpha=0.0) + epoch_1 & epoch_2 WiSE-FT sweep strictly on dev1 tuning split + canary
     candidates_to_eval: list[tuple[str, Path | None, float]] = [("base_a0.0", None, 0.0)]
     for ep in (1, 2):
         ad_p = args.run_dir / f"adapter_epoch_{ep}.pt"
@@ -249,39 +249,39 @@ def main(argv: list[str] | None = None) -> int:
                 candidates_to_eval.append((f"ep{ep}_a{a:g}", ad_p, a))
 
     sweep_rows: list[dict[str, Any]] = []
-    tmp_root = Path(tempfile.mkdtemp(prefix="ar_rr_wise_"))
+    tmp_root = Path(tempfile.mkdtemp(prefix="cr_rr_wise_"))
     try:
         for tag, ad_p, a_val in candidates_to_eval:
             ckpt_p = tmp_root / tag
             export_wise_ft_reranker(args.base_model, ad_p, a_val, ckpt_p, local_files_only=True)
             scorer = TorchCrossEncoderReranker(ckpt_p, device="cuda", batch_size=64, local_files_only=True)
 
-            lg_open = _score_panel_logits(scorer, open_items, pools["open"], svil_idx, dev_corpus, dev_layouts, doc_headers, top_k=32)
-            lg_anc = _score_panel_logits(scorer, anchored_items, pools["anchored"], svil_idx, dev_corpus, dev_layouts, doc_headers, top_k=32)
+            lg_open = _score_panel_logits(scorer, open_items, pools["open"], tune_idx, dev_corpus, dev_layouts, doc_headers, top_k=32)
+            lg_anc = _score_panel_logits(scorer, anchored_items, pools["anchored"], tune_idx, dev_corpus, dev_layouts, doc_headers, top_k=32)
             can_mrr = _eval_canary_mrr(scorer, canary, max_q_per_set=120)
 
-            ev_open_p = _eval_from_precomputed_logits(lg_open, open_items, pools["open"], svil_idx, dev_corpus, dev_layouts, top_k=32, s1_weight=0.0)
-            ev_open_f = _eval_from_precomputed_logits(lg_open, open_items, pools["open"], svil_idx, dev_corpus, dev_layouts, top_k=32, s1_weight=0.5)
-            ev_anc_p = _eval_from_precomputed_logits(lg_anc, anchored_items, pools["anchored"], svil_idx, dev_corpus, dev_layouts, top_k=32, s1_weight=0.0)
-            ev_anc_f = _eval_from_precomputed_logits(lg_anc, anchored_items, pools["anchored"], svil_idx, dev_corpus, dev_layouts, top_k=32, s1_weight=0.5)
+            ev_open_p = _eval_from_precomputed_logits(lg_open, open_items, pools["open"], tune_idx, dev_corpus, dev_layouts, top_k=32, s1_weight=0.0)
+            ev_open_f = _eval_from_precomputed_logits(lg_open, open_items, pools["open"], tune_idx, dev_corpus, dev_layouts, top_k=32, s1_weight=0.5)
+            ev_anc_p = _eval_from_precomputed_logits(lg_anc, anchored_items, pools["anchored"], tune_idx, dev_corpus, dev_layouts, top_k=32, s1_weight=0.0)
+            ev_anc_f = _eval_from_precomputed_logits(lg_anc, anchored_items, pools["anchored"], tune_idx, dev_corpus, dev_layouts, top_k=32, s1_weight=0.5)
 
-            # Composite selection score (strictly internal dev1_sviluppo + OOD canary)
+            # Composite selection score (strictly internal dev1 tuning split + OOD canary)
             comp = 0.40 * ev_open_f["2k"] + 0.40 * ev_anc_f["2k"] + 0.20 * can_mrr["macro"]
             row = {
                 "tag": tag,
                 "adapter": str(ad_p) if ad_p else None,
                 "alpha": a_val,
-                "svil_open_pure": ev_open_p,
-                "svil_open_fused05": ev_open_f,
-                "svil_anc_pure": ev_anc_p,
-                "svil_anc_fused05": ev_anc_f,
+                "tune_open_pure": ev_open_p,
+                "tune_open_fused05": ev_open_f,
+                "tune_anc_pure": ev_anc_p,
+                "tune_anc_fused05": ev_anc_f,
                 "canary_mrr10": can_mrr,
                 "composite": round(comp, 3),
             }
             sweep_rows.append(row)
             print(
-                f"  [{tag:10s}] svil_open: pure={ev_open_p['2k']:5.2f} f05={ev_open_f['2k']:5.2f} | "
-                f"svil_anc: pure={ev_anc_p['2k']:5.2f} f05={ev_anc_f['2k']:5.2f} | "
+                f"  [{tag:10s}] tune_open: pure={ev_open_p['2k']:5.2f} f05={ev_open_f['2k']:5.2f} | "
+                f"tune_anc: pure={ev_anc_p['2k']:5.2f} f05={ev_anc_f['2k']:5.2f} | "
                 f"canary={can_mrr['macro']:5.2f} | comp={comp:.3f}",
                 flush=True,
             )
@@ -292,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
-    # Pick winner strictly by composite score on dev1_sviluppo + OOD canary
+    # Pick winner strictly by composite score on dev1 tuning split + OOD canary
     winner = max(sweep_rows, key=lambda r: r["composite"])
     print(f"\n[WINNER] {winner['tag']} (composite={winner['composite']:.3f})", flush=True)
 
@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     _, int8_p, onnx_check = export_reranker_onnx_int8(win_dir, per_channel=True)
     print(f"[export] ONNX check: {json.dumps(onnx_check)}", flush=True)
 
-    # Calibrate RerankerFusionConfig (top_k, s1_weight, overlap_defer) strictly on dev1_sviluppo!
+    # Calibrate RerankerFusionConfig (top_k, s1_weight, overlap_defer) strictly on dev1 tuning split!
     scorer = TorchCrossEncoderReranker(win_dir, device="cuda", batch_size=64, local_files_only=True)
     lg_open_all = _score_panel_logits(scorer, open_items, pools["open"], all_idx, dev_corpus, dev_layouts, doc_headers, top_k=48)
     lg_anc_all = _score_panel_logits(scorer, anchored_items, pools["anchored"], all_idx, dev_corpus, dev_layouts, doc_headers, top_k=48)
@@ -319,39 +319,39 @@ def main(argv: list[str] | None = None) -> int:
     gc.collect()
     torch.cuda.empty_cache()
 
-    lg_open_svil = [lg_open_all[i] for i in svil_idx]
-    lg_anc_svil = [lg_anc_all[i] for i in svil_idx]
-    lg_open_conf = [lg_open_all[i] for i in conf_idx]
-    lg_anc_conf = [lg_anc_all[i] for i in conf_idx]
+    logits_open_tune = [lg_open_all[i] for i in tune_idx]
+    logits_anc_tune = [lg_anc_all[i] for i in tune_idx]
+    logits_open_confirm = [lg_open_all[i] for i in confirm_idx]
+    logits_anc_confirm = [lg_anc_all[i] for i in confirm_idx]
 
     calib_rows: list[dict[str, Any]] = []
     for top_k in (24, 32, 48):
         for s1_w in (0.0, 0.25, 0.45, 0.65, 0.90):
             ev_o = _eval_from_precomputed_logits(
-                lg_open_svil, open_items, pools["open"], svil_idx, dev_corpus, dev_layouts, top_k=top_k, s1_weight=s1_w
+                logits_open_tune, open_items, pools["open"], tune_idx, dev_corpus, dev_layouts, top_k=top_k, s1_weight=s1_w
             )
             ev_a = _eval_from_precomputed_logits(
-                lg_anc_svil, anchored_items, pools["anchored"], svil_idx, dev_corpus, dev_layouts, top_k=top_k, s1_weight=s1_w
+                logits_anc_tune, anchored_items, pools["anchored"], tune_idx, dev_corpus, dev_layouts, top_k=top_k, s1_weight=s1_w
             )
             # Prioritize zero-regression on open + strong lift on anchored (50/50 harmonic-like balance)
             score_c = 0.55 * ev_o["2k"] + 0.45 * ev_a["2k"]
-            calib_rows.append({"top_k": top_k, "s1_weight": s1_w, "svil_open": ev_o, "svil_anc": ev_a, "score": round(score_c, 3)})
-            print(f"  [calib k={top_k:2d} w={s1_w:.2f}] svil_open={ev_o['2k']:5.2f} (doc1={ev_o['doc1']:4.1f}) | svil_anc={ev_a['2k']:5.2f} | score={score_c:.3f}", flush=True)
+            calib_rows.append({"top_k": top_k, "s1_weight": s1_w, "tune_open": ev_o, "tune_anc": ev_a, "score": round(score_c, 3)})
+            print(f"  [calib k={top_k:2d} w={s1_w:.2f}] tune_open={ev_o['2k']:5.2f} (doc1={ev_o['doc1']:4.1f}) | tune_anc={ev_a['2k']:5.2f} | score={score_c:.3f}", flush=True)
 
     best_cal = max(calib_rows, key=lambda r: r["score"])
     locked_k = int(best_cal["top_k"])
     locked_w = float(best_cal["s1_weight"])
     print(f"\n[LOCKED FUSION] top_k={locked_k}, s1_weight={locked_w}", flush=True)
 
-    # ONE untouched validation on dev1_conferma (26 unseen docs) & full dev1
-    conf_open = _eval_from_precomputed_logits(lg_open_conf, open_items, pools["open"], conf_idx, dev_corpus, dev_layouts, top_k=locked_k, s1_weight=locked_w)
-    conf_anc = _eval_from_precomputed_logits(lg_anc_conf, anchored_items, pools["anchored"], conf_idx, dev_corpus, dev_layouts, top_k=locked_k, s1_weight=locked_w)
+    # ONE untouched validation on dev1 confirmation split (26 unseen docs) & full dev1
+    confirm_open = _eval_from_precomputed_logits(logits_open_confirm, open_items, pools["open"], confirm_idx, dev_corpus, dev_layouts, top_k=locked_k, s1_weight=locked_w)
+    confirm_anc = _eval_from_precomputed_logits(logits_anc_confirm, anchored_items, pools["anchored"], confirm_idx, dev_corpus, dev_layouts, top_k=locked_k, s1_weight=locked_w)
     all_open = _eval_from_precomputed_logits(lg_open_all, open_items, pools["open"], all_idx, dev_corpus, dev_layouts, top_k=locked_k, s1_weight=locked_w)
     all_anc = _eval_from_precomputed_logits(lg_anc_all, anchored_items, pools["anchored"], all_idx, dev_corpus, dev_layouts, top_k=locked_k, s1_weight=locked_w)
 
     print(
-        f"[CONFERMA UNTOUCHED] open={conf_open['2k']:.2f}% (4K={conf_open['4k']:.2f}%, doc1={conf_open['doc1']:.1f}%) | "
-        f"anchored={conf_anc['2k']:.2f}% (4K={conf_anc['4k']:.2f}%, doc1={conf_anc['doc1']:.1f}%)",
+        f"[CONFIRM UNTOUCHED] open={confirm_open['2k']:.2f}% (4K={confirm_open['4k']:.2f}%, doc1={confirm_open['doc1']:.1f}%) | "
+        f"anchored={confirm_anc['2k']:.2f}% (4K={confirm_anc['4k']:.2f}%, doc1={confirm_anc['doc1']:.1f}%)",
         flush=True,
     )
     print(
@@ -389,9 +389,9 @@ def main(argv: list[str] | None = None) -> int:
         "sweep": sweep_rows,
         "winner": winner,
         "onnx_check": onnx_check,
-        "calibration_sviluppo": calib_rows,
+        "calibration_tune": calib_rows,
         "locked_config": {"top_k": locked_k, "s1_weight": locked_w, "overlap_defer_frac": 0.70},
-        "conferma_untouched": {"open": conf_open, "anchored": conf_anc},
+        "confirm_untouched": {"open": confirm_open, "anchored": confirm_anc},
         "dev1_all": {"open": all_open, "anchored": all_anc},
         "onnx_int8_cpu_timing": cpu_bench,
     }

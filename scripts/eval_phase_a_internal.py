@@ -28,14 +28,14 @@ import torch
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
-sys.path.insert(0, str(RADICE / "scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 _PAGE_MARK_RE = re.compile(r"\[\[pagina\s+\d+\]\]", re.I)
 
-WINNER_CKPT = RADICE / "runs" / "2026-11-29-train-definitivo" / "winner_ckpt"
-DEFAULT_CACHE = RADICE / "runs" / "2026-11-30-phase-a" / "dev1_cache"
+WINNER_CKPT = ROOT / "runs" / "2026-11-29-train-definitivo" / "winner_ckpt"
+DEFAULT_CACHE = ROOT / "runs" / "2026-11-30-phase-a" / "dev1_cache"
 
 
 def _clean_cover_header(text: str, issuer: str = "", max_chars: int = 160) -> str:
@@ -53,15 +53,15 @@ def _clean_cover_header(text: str, issuer: str = "", max_chars: int = 160) -> st
 def build_dev1_panels() -> tuple[Any, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
     """Load dev1 corpus, layouts, open items, anchored items, and sviluppo/conferma split map."""
     import baseline_colbert as BC
-    from ar.search import colbert_long as CL
-    from ar.train.colbert_distill import load_split_registry
-    from sistema_finale import DocBM25, log_softmax_prior
+    from cr.search import colbert_long as CL
+    from cr.train.colbert_distill import load_split_registry
+    from final_system import DocBM25, log_softmax_prior
 
     dev_corpus, dev_items = BC._load_dev1()
-    est = RADICE / "data" / "extracted"
+    est = ROOT / "data" / "extracted"
     dev_layouts = CL.load_doc_layouts(dev_corpus, est)
-    reg = load_split_registry(RADICE / "data" / "splits" / "documents.csv")
-    split_data = json.loads((RADICE / "data" / "slice-interna" / "split.json").read_text("utf-8"))
+    reg = load_split_registry(ROOT / "data" / "splits" / "documents.csv")
+    split_data = json.loads((ROOT / "data" / "slice-interna" / "split.json").read_text("utf-8"))
     split_map: dict[str, str] = split_data["documenti"]
 
     bmdoc = DocBM25(est, doc_ids=dev_corpus.doc_ids)
@@ -77,12 +77,12 @@ def build_dev1_panels() -> tuple[Any, dict[str, Any], list[dict[str, Any]], list
         open_items.append(it_open)
 
         issuer = str(reg.get(did, {}).get("emittente", "") or "")
-        hdr = _clean_cover_header(dev_corpus.testi[did], issuer=issuer, max_chars=160)
+        hdr = _clean_cover_header(dev_corpus.texts[did], issuer=issuer, max_chars=160)
         if it["lingua"] == "it":
             q_anc = f"Considera il documento '{hdr}'; {it['question']}"
         else:
             q_anc = f"Consider the document '{hdr}'; {it['question']}"
-        lp_anc = log_softmax_prior(bmdoc.punteggi(q_anc)[pos_c])
+        lp_anc = log_softmax_prior(bmdoc.scores(q_anc)[pos_c])
         it_anc = dict(it)
         it_anc["subsplit"] = sub
         it_anc["question"] = q_anc
@@ -103,7 +103,7 @@ def ensure_cache(
     rebuild: bool = False,
 ) -> Path:
     """Build or reuse compact 2-bit FastPlaid index + ONNX INT8 query embeddings for dev1."""
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
     cmp_dir = cache_dir / "plaid_compact"
     q_open_p = cache_dir / "q_open_onnx.npz"
@@ -187,9 +187,9 @@ def _eval_panel(
     subsplit_filter: str | None = None,
 ) -> dict[str, Any]:
     import baseline_colbert as BC
-    from ar.search import colbert_long as CL
+    from cr.search import colbert_long as CL
 
-    doc_lens = np.diff(dev_corpus.limiti)
+    doc_lens = np.diff(dev_corpus.bounds)
     idxs = [
         i
         for i, it in enumerate(items)
@@ -228,15 +228,15 @@ def _eval_panel(
         total_ms.append(dt + float(enc_ms[i]))
 
         ev = BC._eval_window_list(wins, dev_corpus, it)
-        from ar.train import eval_rapida as E
+        from cr.train import fast_eval as E
 
-        c12k = E.coperture_span_token(E.applica_budget(wins, 12288), dev_corpus, it["di"], it["spans"])
+        c12k = E.token_span_coverages(E.apply_budget(wins, 12288), dev_corpus, it["di"], it["spans"])
         ev["primo_12k"] = float(c12k[0] >= 0.5)
         if wins and wins[0][0] == it["di"]:
             doc_at_1 += 1
         # Track Entity-Drowning diagnostic: gold after first 5% of doc, miss at 2K, rank-1 in first 5%
         di = it["di"]
-        d_s = int(dev_corpus.limiti[di])
+        d_s = int(dev_corpus.bounds[di])
         d_len = max(1, int(doc_lens[di]))
         gold_spans = it["spans"]
         if gold_spans:
@@ -275,8 +275,8 @@ def _eval_panel(
         "all": _agg(recs),
         "sviluppo": _agg([r for r in recs if r["subsplit"] == "sviluppo"]),
         "conferma": _agg([r for r in recs if r["subsplit"] == "conferma"]),
-        "it": _agg([r for r in recs if r["lingua"] == "it"]),
-        "en": _agg([r for r in recs if r["lingua"] == "en"]),
+        "it": _agg([r for r in recs if (r.get("lang") or r["lingua"]) == "it"]),
+        "en": _agg([r for r in recs if (r.get("lang") or r["lingua"]) == "en"]),
         "puntuale": _agg([r for r in recs if r["type"] == "puntuale"]),
         "tabella": _agg([r for r in recs if r["type"] == "tabella"]),
         "long50k": _agg([r for r in recs if r["is_long"]]),
@@ -292,7 +292,7 @@ def _eval_panel(
 
 def _mode_spec(mode: str) -> tuple[bool, bool, Any]:
     """Return (use_bm25f, use_lexical, phase_a_cfg_or_None) for a named ablation mode."""
-    from ar.search.submodular_decoder import PhaseAConfig
+    from cr.search.submodular_decoder import PhaseAConfig
 
     if mode == "baseline":
         return False, False, None
@@ -459,8 +459,8 @@ def _mode_spec(mode: str) -> tuple[bool, bool, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from ar.search import colbert_long as CL
-    from ar.search.doc_router import ContextualPassageBM25, DocRouterBM25F
+    from cr.search import colbert_long as CL
+    from cr.search.doc_router import ContextualPassageBM25, DocRouterBM25F
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)

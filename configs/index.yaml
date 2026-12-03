@@ -1,15 +1,15 @@
-# Indice su disco: quantizzazione, token esclusi, shard (ar/index/, M2).
-# Default: docs/05-numeri-di-riferimento.md §1 e §5; formato: docs/02-formati-dati.md
+# On-disk index: quantization, excluded tokens, shards (cr/index/, M2).
+# Defaults: docs/05-reference-numbers.md §1 and §5; format: docs/02-data-formats.md
 
-quant: int8_per_channel     # alternative: int4, pq32x8, centroid_1bit
-calibration_tokens: 2000000 # campione per le scale per canale (M2-S6-T3)
+quant: int8_per_channel     # alternatives: int4, pq32x8, centroid_1bit
+calibration_tokens: 2000000 # sample for per-channel scales (M2-S6-T3)
 exclude: [bos, template, page_marker, empty_line]
-# Ablation: + norm_outlier (sopra il 99,9° percentile); il default lo decide il
-# report delle norme di M0-S1-T4.
+# Ablation: + norm_outlier (above 99.9th percentile); default decided by
+# the M0-S1-T4 norm report.
 
-max_tokens_per_shard: 67108864      # 2^26 (docs/02: un documento non attraversa due shard)
-tokens_per_shard_target: 10000000   # in pratica uno shard ogni ~10M token
+max_tokens_per_shard: 67108864      # 2^26 (docs/02: a document never spans two shards)
+tokens_per_shard_target: 10000000   # in practice one shard every ~10M tokens
 
-# Hidden state per lo sviluppo (M2-S6-T4): servono a riproiettare senza rifare il forward.
+# Hidden states for development (M2-S6-T4): allow re-projecting without rerunning forward.
 keep_hidden_states: true
 hidden_layers: [8, 12, 16]

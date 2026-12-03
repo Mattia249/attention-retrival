@@ -1,11 +1,11 @@
-# Valutazione: budget, set, baseline, bootstrap (ar/eval/).
-# Protocollo: docs/04-protocollo-di-valutazione.md; numeri: docs/05 §4 e §7.
+# Evaluation: budgets, sets, baselines, bootstrap (cr/eval/).
+# Protocol: docs/04-evaluation-protocol.md; numbers: docs/05 §4 and §7.
 
 budgets_tokens: [1024, 2048, 4096]
 budget_default: 2048
 multihop_budget: 4096
 figure_budget_pages: 3
-coverage_min: 0.5           # ogni span di un multi-hop coperto almeno al 50%
+coverage_min: 0.5           # every hop in a multi-hop covered at least 50%
 
 sets:
   real: data/eval/real.jsonl
@@ -16,20 +16,20 @@ sets:
 bootstrap:
   n: 10000
   seed: 0
-  margin_points: 3.0        # provvisorio: definitivo a fine M0 (M0-S3-T5)
+  margin_points: 3.0        # provisional: finalized at end of M0 (M0-S3-T5)
 
 latency:
-  n_queries: 200            # docs/04 §Latenza
+  n_queries: 200            # docs/04 §Latency
   warmup: 20
   devices: [cuda]
 
 baselines:
-  chunk_tokens: 512         # RAG a chunk (docs/04)
-  chunk_overlap: 64         # provvisorio
+  chunk_tokens: 512         # chunked RAG (docs/04)
+  chunk_overlap: 64         # provisional
   reranker_top: 50
   late_chunking_model: jinaai/jina-embeddings-v3
   late_chunking_context: 8192
-  multivector_model: ""     # GTE-ModernColBERT: ID su Hugging Face da verificare in V11
+  multivector_model: ""     # GTE-ModernColBERT: Hugging Face ID to verify in V11
   embedder_model: Qwen/Qwen3-Embedding-0.6B
   reranker_model: Qwen/Qwen3-Reranker-0.6B
 

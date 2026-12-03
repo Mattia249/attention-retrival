@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Trained LoRA adapters for Attention-Retrieval (Stage-1 chunk-free ColBERT + opt-in Stage-2 multilingual reranker). Run `python scripts/setup_models.py` to merge WiSE-FT weights and export CPU ONNX INT8 models into models/built/.",
+  "description": "Trained LoRA adapters for Chunkless-Retrieval (Stage-1 chunk-free ColBERT + opt-in Stage-2 multilingual reranker). Run `python scripts/setup_models.py` to merge WiSE-FT weights and export CPU ONNX INT8 models into models/built/.",
   "colbert": {
     "base_model": "lightonai/mLateOn",
     "license": "Apache-2.0",

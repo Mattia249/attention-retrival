@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from ar.train.reranker_distill import (
+from cr.train.reranker_distill import (
     LoRALinear,
     export_wise_ft_reranker,
     inject_lora_reranker,

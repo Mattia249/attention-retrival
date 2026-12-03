@@ -1,45 +1,45 @@
-# Dataset v2: domande difficili su basi documentali (specifica)
+# Dataset v2: Hard Questions on Document Bases (Specification)
 
-Stato: specifica del 2026-11-26, approvata dall'utente. Sostituisce, per lo sviluppo, il dev attuale (p2r1 e Luna-dev), che resta come set facile di regressione. Motivo: il dev attuale nomina il documento nella domanda, è lessicale, ha un solo salto e condivide il generatore con il training; le domande vere non nominano il documento, possono essere multi-hop, usare tabelle (grafici: dopo) e sono in più lingue (italiano e inglese principali, il sistema deve poter essere multilingua).
+Status: specification of 2026-11-26, approved by the user. Replaces, for development, the current dev set (p2r1 and Luna-dev), which remains as an easy regression set. Reason: the current dev names the document in the question, is lexical, is single-hop, and shares its generator with training; real questions do not name the document, can be multi-hop, use tables (charts: later), and span multiple languages (Italian and English primary; the system must be able to be multilingual).
 
-## Regole ferme
-- **Nessun benchmark esterno entra nel training o in alcun algoritmo.** Gli esterni (LegalBench-RAG, QASPER, FinanceBench…) misurano e basta.
-- **I 389 contratti `controllo_facile` (CUAD) sono esclusi** da basi, generazione, contesti di training e pool del prior: 376 sono anche in LegalBench-RAG. Verificato il 2026-11-26: nessuno è in `data/extracted`.
-- **Generatori:** solo Luna per le domande e Haiku per il codice; mai Strata (decisione dell'utente). Quota Luna usabile fino a esaurimento. Poiché dev e test non hanno un secondo generatore, si riduce la condivisione di stile con prompt e regole diversi da quelli del train dove possibile, giudici di un'altra famiglia (Claude/Haiku) a campione, e si dichiara il rischio.
-- **Il test sigillato (53 documenti) non si apre prima del gate G3.** Il runner rifiuta di generarlo senza un flag esplicito.
-- **I metadati dei documenti (tipo, emittente, gruppo) servono solo a costruire il dataset.** Nessun componente del sistema li usa: la base documentale deve poter essere qualunque.
-- **Grafici: dopo** (fase M5). Il generatore non vede le immagini.
+## Firm Rules
+- **No external benchmark enters training or any algorithm.** Externals (LegalBench-RAG, QASPER, FinanceBench…) measure only.
+- **The 389 `controllo_facile` (CUAD) contracts are excluded** from bases, generation, training contexts, and the prior pool: 376 are also in LegalBench-RAG. Verified 2026-11-26: none are in `data/extracted`.
+- **Generators:** only Luna for questions and Haiku for code; never Strata (user decision). Luna quota usable until exhausted. Since dev and test lack a second generator, style sharing is reduced with different prompts and rules from train where possible, sample judges from another family (Claude/Haiku), and the risk is disclosed.
+- **The sealed test set (53 documents) is not opened before gate G3.** The runner refuses to generate it without an explicit flag.
+- **Document metadata (type, issuer, group) is used only to build the dataset.** No system component uses it: any document base must work.
+- **Charts: later** (phase M5). The generator does not see images.
 
-## Basi documentali
-Una base è un insieme di documenti tra cui si cerca. Una domanda appartiene a un documento e vale in una base solo se ha risposta unica in quella base. Tre regimi, riportati separatamente:
-- **tipica:** al massimo un documento per tipo (6 tipi), 3–6 documenti, emittenti diversi, lingue miste. È il caso più frequente nelle basi vere («un Cerved per base»).
-- **difficile:** 4–10 documenti con più documenti dello stesso tipo, comprese coppie quasi gemelle (stesso gruppo in anni diversi, manuali simili).
-- **grande:** tutti i documenti dello split, per la curva di scala del gate G3 (1M–10M token).
-Le basi si costruiscono dentro ogni split (train/dev/test), rispettando i gruppi per emittente. Script: `scripts/costruisci_basi.py` → `data/synth-v2/basi.json`.
+## Document Bases
+A base is a set of documents to search over. A question belongs to one document and is valid in a base only if it has a unique answer in that base. Three regimes, reported separately:
+- **tipica (typical):** at most one document per type (6 types), 3–6 documents, different issuers, mixed languages. Most frequent case in real bases ("one Cerved per base").
+- **difficile (hard):** 4–10 documents with multiple documents of the same type, including near-twin pairs (same group in different years, similar manuals).
+- **grande (large):** all documents in the split, for the gate G3 scaling curve (1M–10M tokens).
+Bases are built inside each split (train/dev/test), respecting issuer groups. Script: `scripts/build_bases.py` → `data/synth-v2/basi.json`.
 
-## Domande
-Ogni documento riceve domande senza il nome del documento e a bassa sovrapposizione lessicale; la validità per base si calcola dopo.
-- **Tipi:** `puntuale`; `tabella` (la riga si identifica dalla sua etichetta e dalla colonna/anno, non dal documento); `multihop2` (due salti nello stesso documento, entrambi necessari); poi multi-hop tra documenti della stessa base tramite un'entità ponte.
-- **Mix indicativo (train):** circa 40% senza nome e a bassa sovrapposizione, 25% tabelle, 20% multi-hop, 15% con nome e lessicali (riuso delle esistenti, per risparmiare quota). Il filtro per difficoltà (BM25 sbaglia) si usa solo sui sottoinsiemi di valutazione, non sul train.
-- **Lingue:** domanda nella lingua del documento più la traduzione nell'altra lingua (`question_alt`), per misurare il cross-lingua (italiano su documento inglese e viceversa). Altre lingue: solo valutazione.
-- **Campi del record:** compatibili con il vecchio formato (`answer_char_spans`: puntuale [risposta], tabella [riga, intestazione], multihop [salto A, salto B]) più campi espliciti `hop_spans` (solo gli span di risposta) e `header_char_spans`. Il codice di training attuale usa `answer_char_spans[0]` come risposta e `[1]` come intestazione: va adattato prima dell'addestramento multi-hop.
+## Questions
+Each document receives questions without the document name and with low lexical overlap; per-base validity is computed afterward.
+- **Types:** `puntuale` (factual); `tabella` (table: the row is identified by its label and column/year, not the document); `multihop2` (two hops in the same document, both required); later cross-document multi-hop within the same base via a bridge entity.
+- **Indicative mix (train):** ~40% nameless low-overlap, 25% tables, 20% multi-hop, 15% named lexical (reusing existing ones to save quota). Difficulty filtering (BM25 fails) is used only on evaluation subsets, never on train.
+- **Languages:** question in the document's language plus a translation in the other language (`question_alt`), to measure cross-lingual retrieval (Italian on English document and vice versa). Other languages: evaluation only.
+- **Record fields:** compatible with the old format (`answer_char_spans`: puntuale [answer], tabella [row, header], multihop [hop A, hop B]) plus explicit `hop_spans` (answer spans only) and `header_char_spans`. Current training code uses `answer_char_spans[0]` as answer and `[1]` as header: must be adapted before multi-hop training.
 
-## Controlli di validità (dopo la generazione)
-1. **Citazione letterale** trovata nel `text.txt` del documento e fuori dall'indice.
-2. **Nome del documento assente** e sovrapposizione lessicale bassa (≤ 3 parole consecutive in comune con la citazione).
-3. **Unicità nella base** (per ogni base che contiene il documento): deterministico (il testo oro normalizzato non compare in altri documenti della base) più un giudice LLM (altri documenti della base rispondono comunque?). Le domande non uniche sono escluse da quella base o riportate a parte.
-4. **Multi-hop:** entrambi i salti necessari (un giudice verifica che A da solo o B da solo non bastino).
-5. **Fuga del prior** sul set: accuratezza top-1/top-3 del prior di documento sulle domande senza nome; se resta intorno all'80% il set non è realistico (sugli esterni era 60–68%).
-6. **Audit a campione** (io e l'advisor) prima di scalare: tasso di accettazione e costo per domanda accettata nel pilota.
+## Validity Checks (Post-Generation)
+1. **Verbatim quote** found in the document's `text.txt` and outside the table of contents.
+2. **Document name absent** and low lexical overlap (≤ 3 consecutive shared words with the quote).
+3. **Uniqueness in base** (for every base containing the document): deterministic check (normalized gold text does not appear in other base documents) plus LLM judge (do other base documents answer anyway?). Non-unique questions are excluded from that base or reported separately.
+4. **Multi-hop:** both hops required (a judge verifies that A alone or B alone does not suffice).
+5. **Prior leakage** on the set: top-1/top-3 accuracy of the document prior on nameless questions; if it stays around 80%, the set is unrealistic (on externals it was 60–68%).
+6. **Sample audit** (myself and advisor) before scaling: acceptance rate and cost per accepted question in the pilot.
 
-## Metriche
-- **Singolo salto:** recall@2K (≥ 50% dello span oro) **e** copertura media dei token oro **e** quota con il 100% dei token; l'obiettivo dell'utente («≥ 90% dei token corretti @2K») si riporta nelle due letture finché non scelta.
-- **Multi-hop:** copertura di tutti gli span entro 2K, riportata a parte; l'obiettivo del 90% vale prima per il singolo salto. Retrieval iterativo = fase M6, non ora.
-- Tutte le misure per regime di base (tipica, difficile, grande) e per lingua; con NMS48 come configurazione di riferimento.
+## Metrics
+- **Single-hop:** recall@2K (≥ 50% of gold span) **and** mean gold token coverage **and** fraction with 100% of tokens; the user's target ("≥ 90% of correct tokens @2K") is reported under both readings until chosen.
+- **Multi-hop:** coverage of all spans within 2K, reported separately; the 90% target applies to single-hop first. Iterative retrieval = phase M6, not now.
+- All measurements broken down by base regime (tipica, difficile, grande) and by language; with NMS48 as reference configuration.
 
-## Ordine di lavoro
-1. Prova rapida: dev attuale senza nome (nuovi qid per evitare la cache delle domande, controllo di fuga, ambiguità). `scripts/dev_senza_nome.py`.
-2. Basi documentali (`scripts/costruisci_basi.py`) e generatore p4 (`src/ar/data/synth_v2.py`, `scripts/genera_luna_v2.py`).
-3. Pilota di poche centinaia di domande sui documenti di dev con audit a campione → stima del costo.
-4. Dev difficile (e test sigillato, non aperto) e misura di NMS48, head sola e RAG ibrido con reranker (chunk 512/64 e 256/128).
-5. Train con Luna dopo il pilota; poi riaddestramento (contesti multi-documento dalle basi, negativi difficili dalla stessa base, loss con più span positivi, warm-start contro controllo), con criterio di successo fissato prima: ≥ +1 punto a 2K sul dev difficile con validazione a 2 blocchi per documento, nessun calo sulla fetta lessicale.
+## Work Order
+1. Quick test: current dev without names (new qids to bypass question cache, leakage check, ambiguity). `scripts/dev_nameless.py`.
+2. Document bases (`scripts/build_bases.py`) and p4 generator (`src/cr/data/synth_v2.py`, `scripts/generate_luna_v2.py`).
+3. Pilot of a few hundred questions on dev documents with sample audit → cost estimate.
+4. Hard dev (and sealed test, unopened) and measurement of NMS48, head-only, and hybrid RAG with reranker (512/64 and 256/128 chunks).
+5. Train with Luna after pilot; then retrain (multi-document contexts from bases, hard negatives from the same base, multi-span positive loss, warm-start vs control), with pre-set success criterion: ≥ +1 point at 2K on hard dev with 2-block-per-document validation, no drop on the lexical slice.

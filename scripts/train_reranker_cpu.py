@@ -2,7 +2,7 @@
 
 Uses ``Horizon-Labs/multilingual-reranker-small`` (ModernBERT 22L H=384, Apache 2.0, 40+ langs)
 and the already-annotated ``data/training_colbert/mix_definitivo_distill.jsonl`` (~240K pairs).
-Saves epoch & step LoRA+head adapters ready for leak-free WiSE-FT selection on dev1_sviluppo.
+Saves epoch & step LoRA+head adapters ready for leak-free WiSE-FT selection on dev1 tuning subset (sviluppo).
 """
 
 from __future__ import annotations
@@ -23,10 +23,10 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-RADICE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RADICE / "src"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
-from ar.train.reranker_distill import (
+from cr.train.reranker_distill import (
     format_group_for_training,
     inject_lora_reranker,
     load_distill_groups,
@@ -38,9 +38,9 @@ from ar.train.reranker_distill import (
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base-model", type=str, default="Horizon-Labs/multilingual-reranker-small")
-    p.add_argument("--data", type=Path, default=RADICE / "data" / "training_colbert" / "mix_definitivo_distill.jsonl")
-    p.add_argument("--extracted", type=Path, default=RADICE / "data" / "extracted")
-    p.add_argument("--out-dir", type=Path, default=RADICE / "runs" / "2026-11-30-train-reranker-cpu")
+    p.add_argument("--data", type=Path, default=ROOT / "data" / "training_colbert" / "mix_definitivo_distill.jsonl")
+    p.add_argument("--extracted", type=Path, default=ROOT / "data" / "extracted")
+    p.add_argument("--out-dir", type=Path, default=ROOT / "runs" / "2026-11-30-train-reranker-cpu")
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--batch-groups", type=int, default=8, help="Groups per micro-batch (8 groups x 8 = 64 seqs)")
     p.add_argument("--grad-accum", type=int, default=4, help="Effective batch = 32 groups (256 pairs)")
